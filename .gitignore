@@ -1,1 +1,3 @@
 /dist/
+/references/lumix-auto-save/.lumix/
+/references/lumix-auto-save/scripts/__pycache__/
