@@ -1,0 +1,13 @@
+appname=lumixsync
+version=0.1.0
+display_name=LUMIX Sync
+desc=LUMIX camera sync application shell
+maintainer=LUMIX Sync
+distributor=LUMIX Sync
+source=thirdparty
+platform=x86
+os_min_version=1.1.3100
+desktop_uidir=ui
+desktop_applaunchname=lumixsync.main
+ctl_stop=true
+disable_authorization_path=true

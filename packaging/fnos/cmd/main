@@ -1,0 +1,56 @@
+#!/bin/bash
+set -u
+
+: "${TRIM_PKGVAR:?}" "${TRIM_APPDEST:?}"
+binary="$TRIM_APPDEST/lumixsync"
+socket="$TRIM_APPDEST/app.sock"
+pidfile="$TRIM_PKGVAR/lumixsync.pid"
+logfile="$TRIM_PKGVAR/lumixsync.log"
+mkdir -p "$TRIM_PKGVAR" || exit 1
+exec 9>"$TRIM_PKGVAR/lifecycle.lock"
+flock -x 9 || exit 1
+
+running() {
+  [ -f "$pidfile" ] || return 1
+  pid=$(cat "$pidfile")
+  case "$pid" in ''|*[!0-9]*) return 1;; esac
+  [ "$(readlink -f "/proc/$pid/exe" 2>/dev/null)" = "$(readlink -f "$binary")" ]
+}
+
+case "${1:-}" in
+  start)
+    if running; then exit 0; fi
+    rm -f "$pidfile"
+    if [ -e "$socket" ] || [ -S "$socket" ]; then
+      echo "Socket already exists: $socket; inspect before retrying" >> "$logfile"
+      exit 1
+    fi
+    "$binary" -socket "$socket" >> "$logfile" 2>&1 9>&- &
+    pid=$!
+    echo "$pid" > "$pidfile"
+    for attempt in 1 2 3 4 5; do
+      if ! running; then rm -f "$pidfile"; exit 1; fi
+      if "$binary" -socket "$socket" -check >> "$logfile" 2>&1; then exit 0; fi
+      sleep 1
+    done
+    if running; then kill "$pid"; fi
+    rm -f "$pidfile"
+    exit 1
+    ;;
+  stop)
+    if running; then
+      kill "$pid" || exit 1
+      for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if ! running; then break; fi
+        sleep 1
+      done
+      if running; then echo "Service did not stop: $pid" >> "$logfile"; exit 1; fi
+    fi
+    rm -f "$pidfile"
+    ;;
+  status)
+    if running && "$binary" -socket "$socket" -check >/dev/null 2>&1; then exit 0; fi
+    exit 3
+    ;;
+  *) echo "Usage: $0 {start|stop|status}" >&2; exit 1;;
+esac
