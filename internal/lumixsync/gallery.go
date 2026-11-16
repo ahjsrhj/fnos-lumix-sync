@@ -1,0 +1,161 @@
+package lumixsync
+
+import (
+	"bytes"
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type MediaResource struct {
+	URL      string `xml:",chardata"`
+	Protocol string `xml:"protocolInfo,attr"`
+	Size     int64  `xml:"size,attr"`
+}
+
+type GalleryItem struct {
+	ID        string          `xml:"id,attr"`
+	Title     string          `xml:"title"`
+	Date      string          `xml:"date"`
+	Class     string          `xml:"class"`
+	Resources []MediaResource `xml:"res"`
+}
+
+type GalleryContainer struct {
+	ID    string `xml:"id,attr"`
+	Title string `xml:"title"`
+}
+type GalleryPage struct {
+	Items          []GalleryItem
+	Containers     []GalleryContainer
+	NumberReturned int
+	TotalMatches   int
+}
+
+type GalleryClient struct {
+	origin *url.URL
+	client *http.Client
+}
+
+func NewGalleryClient(origin string, client *http.Client) (*GalleryClient, error) {
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Scheme != "http" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
+		return nil, errors.New("invalid camera origin")
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	copyClient := *client
+	copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &GalleryClient{origin: parsed, client: &copyClient}, nil
+}
+
+func (gallery *GalleryClient) Browse(ctx context.Context, objectID string, start, count int) (GalleryPage, error) {
+	if objectID == "" || len(objectID) > 256 || start < 0 || count < 1 || count > 500 {
+		return GalleryPage{}, errors.New("invalid gallery page request")
+	}
+	var escaped bytes.Buffer
+	if err := xml.EscapeText(&escaped, []byte(objectID)); err != nil {
+		return GalleryPage{}, errors.New("invalid object ID")
+	}
+	body := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:Browse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1" xmlns:pana="urn:schemas-panasonic-com:pana"><ObjectID>%s</ObjectID><BrowseFlag>BrowseDirectChildren</BrowseFlag><Filter>*</Filter><StartingIndex>%d</StartingIndex><RequestedCount>%d</RequestedCount><SortCriteria></SortCriteria><pana:X_FromCP>LumixLink2.0</pana:X_FromCP></u:Browse></s:Body></s:Envelope>`, escaped.String(), start, count)
+	endpoint := *gallery.origin
+	endpoint.Path = "/Server0/CDS_control"
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), strings.NewReader(body))
+	if err != nil {
+		return GalleryPage{}, errors.New("invalid gallery request")
+	}
+	request.Header.Set("User-Agent", "Panasonic MIL DLNA CP UPnP/1.0")
+	request.Header.Set("Accept-Charset", "UTF-8")
+	request.Header.Set("Content-Type", `text/xml; charset="utf-8"`)
+	request.Header.Set("SOAPAction", "urn:schemas-upnp-org:service:ContentDirectory:1#Browse")
+	response, err := gallery.client.Do(request)
+	if err != nil {
+		return GalleryPage{}, errors.New("gallery request failed")
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return GalleryPage{}, fmt.Errorf("gallery returned HTTP %d", response.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, 4<<20+1))
+	if err != nil || len(data) > 4<<20 {
+		return GalleryPage{}, errors.New("invalid gallery response")
+	}
+	var envelope struct {
+		Body struct {
+			Response struct {
+				Result string `xml:"Result"`
+				Number string `xml:"NumberReturned"`
+				Total  string `xml:"TotalMatches"`
+			} `xml:"BrowseResponse"`
+		} `xml:"Body"`
+	}
+	if xml.Unmarshal(data, &envelope) != nil {
+		return GalleryPage{}, errors.New("invalid gallery response")
+	}
+	result := envelope.Body.Response
+	number, err := strconv.Atoi(strings.TrimSpace(result.Number))
+	if err != nil || number < 0 || number > count {
+		return GalleryPage{}, errors.New("invalid gallery page count")
+	}
+	total, err := strconv.Atoi(strings.TrimSpace(result.Total))
+	if err != nil || total < 0 {
+		return GalleryPage{}, errors.New("invalid gallery total")
+	}
+	var entries struct {
+		XMLName    xml.Name           `xml:"DIDL-Lite"`
+		Items      []GalleryItem      `xml:"item"`
+		Containers []GalleryContainer `xml:"container"`
+	}
+	if xml.Unmarshal([]byte(result.Result), &entries) != nil || len(entries.Items)+len(entries.Containers) != number {
+		return GalleryPage{}, errors.New("invalid gallery entries")
+	}
+	return GalleryPage{Items: entries.Items, Containers: entries.Containers, NumberReturned: number, TotalMatches: total}, nil
+}
+
+func (gallery *GalleryClient) ListChildren(ctx context.Context, objectID string, pageSize, maxEntries int) (GalleryPage, error) {
+	if pageSize < 1 || pageSize > 500 || maxEntries < 1 {
+		return GalleryPage{}, errors.New("invalid gallery limits")
+	}
+	var all GalleryPage
+	seen := make(map[string]bool)
+	for start := 0; ; {
+		page, err := gallery.Browse(ctx, objectID, start, pageSize)
+		if err != nil {
+			return GalleryPage{}, err
+		}
+		if page.TotalMatches > maxEntries || start+page.NumberReturned > page.TotalMatches || (start > 0 && page.TotalMatches != all.TotalMatches) {
+			return GalleryPage{}, errors.New("inconsistent gallery pagination")
+		}
+		for _, item := range page.Items {
+			if item.ID == "" || seen[item.ID] {
+				return GalleryPage{}, errors.New("duplicate or empty gallery object ID")
+			}
+			seen[item.ID] = true
+		}
+		for _, container := range page.Containers {
+			if container.ID == "" || seen[container.ID] {
+				return GalleryPage{}, errors.New("duplicate or empty gallery object ID")
+			}
+			seen[container.ID] = true
+		}
+		all.Items = append(all.Items, page.Items...)
+		all.Containers = append(all.Containers, page.Containers...)
+		all.TotalMatches = page.TotalMatches
+		all.NumberReturned += page.NumberReturned
+		start += page.NumberReturned
+		if start == page.TotalMatches {
+			return all, nil
+		}
+		if page.NumberReturned == 0 {
+			return GalleryPage{}, errors.New("gallery returned an incomplete page")
+		}
+	}
+}

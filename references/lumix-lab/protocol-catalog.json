@@ -1,0 +1,56 @@
+{
+  "sample": {
+    "app": "LUMIX Lab",
+    "version": "3.1.0",
+    "package": "com.panasonic.jp.lumixlab",
+    "analysis": "static-dex"
+  },
+  "ble": {
+    "service": "054ac620-3214-11e6-ac0d-0002a5d5c51b",
+    "characteristics": {
+      "WIFI_SSID": "657edba2-5bc8-42dd-974f-21871d7dbcd1",
+      "WIFI_PASSWORD": "42d509f7-f122-4816-92d1-5e402d9453cb",
+      "INITIAL_INFORM": "239c7203-922f-43e9-bdf1-6d1fedf6f43f",
+      "APP_INFO": "ed8b1352-5aa7-4155-b7c9-521292dd1932",
+      "APP_UUID": "bff12e7f-5944-4eb6-a90f-48d8786157ea",
+      "ACTION_MODE": "7644371c-1ddc-4b16-832f-f07c322e311b",
+      "ACTION_MODE_RESULT": "6c875728-7636-425e-818a-f1d93a39e075",
+      "AP_STATE": "dcba3a74-80bc-4919-8ef4-0c9f99cc20dd",
+      "AUTO_TRANSFER_START_CMD": "09b2bddf-452b-48e8-96de-92954f48c21b",
+      "AUTO_TRANSFER_START_NOTIFY": "52f8c131-dd62-4e34-9283-3086db261fad",
+      "AUTO_TRANSFER_OBJ": "30185b4a-f18f-44c1-9b19-1bf787956185",
+      "CER_FINGER_PRINT": "1be8a9e3-178b-46c4-b6b3-43d4a5311fc1"
+    },
+    "status": "uuid-observed; permissions-and-payloads-unverified"
+  },
+  "https": {
+    "defaultBaseURL": "https://192.168.54.1/",
+    "authentication": {
+      "method": "POST",
+      "path": "auth",
+      "requestFields": ["AppInfo", "Uuid", "FriendlyName"],
+      "responseFields": ["Header.ResponseCode", "Header.Messages", "Data.AuthToken"],
+      "status": "static-observation; server-requirements-unverified"
+    },
+    "readOnlyEndpoints": [
+      "media/gallery/count",
+      "media/gallery/current-sd",
+      "media/gallery/info",
+      "media/gallery/thumbnail",
+      "media/transfer/count",
+      "media/transfer/info",
+      "media/image",
+      "auto-transfer/get-content-info"
+    ],
+    "stateChangingEndpoints": [
+      "media/transfer/notify"
+    ],
+    "status": "paths-observed; request-values-and-response-semantics-partially-unverified"
+  },
+  "implementationPolicy": {
+    "allowUnverifiedBleWrites": false,
+    "allowInsecureTLS": false,
+    "assumeImageIdPermanent": false,
+    "enableAutomaticTransferByDefault": false
+  }
+}

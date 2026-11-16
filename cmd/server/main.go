@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -55,7 +56,17 @@ func main() {
 		}
 	}
 	log.Printf("LUMIX Sync %s listening on %s", version, listener.Addr())
-	service := &http.Server{Handler: server.Handler(version), ReadHeaderTimeout: 5 * time.Second}
+	configPath := ""
+	if packageVariable := os.Getenv("TRIM_PKGVAR"); packageVariable != "" {
+		configPath = filepath.Join(packageVariable, "config.json")
+	} else if configDir, err := os.UserConfigDir(); err == nil {
+		configPath = filepath.Join(configDir, "lumixsync", "config.json")
+	}
+	runtime, err := server.NewRuntime(version, configPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	service := &http.Server{Handler: server.HandlerWithRuntime(version, runtime), ReadHeaderTimeout: 5 * time.Second}
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
