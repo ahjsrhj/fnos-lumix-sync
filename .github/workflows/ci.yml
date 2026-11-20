@@ -1,0 +1,50 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: FPK (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    env:
+      FNPACK: /usr/local/bin/fnpack
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test
+        if: matrix.arch == 'amd64'
+        run: go test ./...
+
+      - name: Install fnpack
+        run: sudo ./scripts/install-fnpack.sh
+
+      - name: Build FPK
+        run: |
+          version="0.1.0-dev.${GITHUB_RUN_NUMBER}+${GITHUB_SHA::7}"
+          ./scripts/build-fpk.sh "${{ matrix.arch }}" "$version"
+          cp "dist/lumixsync-${{ matrix.arch }}.fpk" "dist/lumixsync-${{ matrix.arch }}-$version.fpk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fpk-${{ matrix.arch }}
+          path: dist/lumixsync-${{ matrix.arch }}-*.fpk
+          if-no-files-found: error

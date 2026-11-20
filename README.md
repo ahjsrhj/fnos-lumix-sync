@@ -7,13 +7,15 @@
 
 ## 构建和安装
 
-需要 Go 1.18 或更高版本以及官方 `fnpack`（本地使用 1.2.3 构建）。从仓库根目录运行：
+需要 Go 1.18 或更高版本以及官方 `fnpack`（明确使用 1.2.3，其他版本未验证）。从仓库根目录运行：
 
 ```sh
 go test ./...
 ./scripts/build-fpk.sh amd64  # x86-64
 ./scripts/build-fpk.sh arm64  # ARM64
 ```
+
+官方 `fnpack` 二进制未发布在 Release 中，CI 通过 `scripts/install-fnpack.sh` 从固定 commit 下载并校验 SHA256；本地也可用 `FNPACK=/path/to/fnpack ./scripts/build-fpk.sh ...` 指定已有 `fnpack`。可选第二个参数指定版本，会在 FPK manifest 与二进制中同时生效，例如 `./scripts/build-fpk.sh arm64 v0.2.3`。
 
 构建结果分别为 `dist/lumixsync-amd64.fpk` 和 `dist/lumixsync-arm64.fpk`。按 NAS 的 CPU 架构选择，在 fnOS 应用中心手动安装；启动后从桌面打开 LUMIX Sync。应用使用统一网关，声明最低 fnOS 版本 1.1.3100（国内版），实际兼容性必须在目标设备验证；ARM64 和 x86-64 目前仅完成交叉构建，不代表目标设备兼容性已通过。
 
@@ -25,6 +27,11 @@ go test ./...
 - 在目标设备记录设备型号、CPU 架构、fnOS 版本及 FPK 版本，逐项验证安装、桌面入口、状态、重复启动、停止、重启、异常退出、系统重启和卸载。未在真实 fnOS 上验收，卸载或升级对平台应用数据的处理以实测为准；实验性同步会在目标目录创建照片文件，不覆盖已有文件。
 - 包含的图标来自 `fnpack create` 默认模板，为一期占位素材。
 
+## 持续集成与发布
+
+- 推送 `main` 触发 `.github/workflows/ci.yml`：运行测试，交叉构建 amd64/arm64 两个 FPK（版本 `0.1.0-dev.<run>+<sha>`），作为构建产物上传，不创建 Release。
+- 推送 `vX.Y.Z` 形式的 tag 触发 `.github/workflows/release.yml`：以去掉 `v` 的版本号构建并注入二进制与 manifest，在 Release 下上传 `lumixsync-<version>-amd64.fpk` 与 `lumixsync-<version>-arm64.fpk`；Release 不存在时自动创建并生成说明，重新运行同名 tag 时会覆盖同名产物。
+- 需要补发或重传时，在 Actions 中手动运行 `Release` 并填写已有 tag。
 ## 当前限制
 
 - 静态协议资料没有替代 S9 真机验证；支持的机型、固件、网络拓扑和媒体字段映射尚未形成 Go/No-Go 结论。

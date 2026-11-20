@@ -15,7 +15,7 @@ import (
 	"fnos-lumix-sync/internal/server"
 )
 
-var version = "0.1.0"
+var version = "dev"
 
 func main() {
 	socket := flag.String("socket", "", "Unix socket path")
