@@ -19,12 +19,8 @@ concurrency:
 
 jobs:
   release:
-    name: FPK (${{ matrix.arch }})
+    name: Build and publish FPKs
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [amd64, arm64]
     env:
       FNPACK: /usr/local/bin/fnpack
       TAG: ${{ inputs.tag || github.ref_name }}
@@ -53,33 +49,30 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
 
       - name: Test
-        if: matrix.arch == 'amd64'
         run: go test ./...
 
       - name: Install fnpack
         run: sudo ./scripts/install-fnpack.sh
 
-      - name: Build FPK
+      - name: Build FPKs
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          ./scripts/build-fpk.sh "${{ matrix.arch }}" "${{ steps.version.outputs.version }}"
-          cp "dist/lumixsync-${{ matrix.arch }}.fpk" "dist/lumixsync-${{ steps.version.outputs.version }}-${{ matrix.arch }}.fpk"
+          for arch in amd64 arm64; do
+            ./scripts/build-fpk.sh "$arch" "$VERSION"
+            cp "dist/lumixsync-$arch.fpk" "dist/lumixsync-$VERSION-$arch.fpk"
+          done
+          ls -l dist
 
       - name: Upload to release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          tag="$TAG"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "dist/lumixsync-${{ steps.version.outputs.version }}-*.fpk" --clobber
-            exit 0
-          fi
-          if [ "${{ matrix.arch }}" = amd64 ]; then
-            gh release create "$tag" dist/lumixsync-*.fpk \
-              --title "$tag" \
-              --generate-notes \
-              --verify-tag
+          assets=("dist/lumixsync-$VERSION-amd64.fpk" "dist/lumixsync-$VERSION-arm64.fpk")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            echo "::error::Release '$tag' was not created by the amd64 job"
-            exit 1
+            gh release create "$TAG" "${assets[@]}" --title "$TAG" --generate-notes --verify-tag
           fi

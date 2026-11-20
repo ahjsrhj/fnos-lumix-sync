@@ -30,7 +30,7 @@ go test ./...
 ## 持续集成与发布
 
 - 推送 `main` 触发 `.github/workflows/ci.yml`：运行测试，交叉构建 amd64/arm64 两个 FPK（版本 `0.1.0-dev.<run>+<sha>`），作为构建产物上传，不创建 Release。
-- 推送 `vX.Y.Z` 形式的 tag 触发 `.github/workflows/release.yml`：以去掉 `v` 的版本号构建并注入二进制与 manifest，在 Release 下上传 `lumixsync-<version>-amd64.fpk` 与 `lumixsync-<version>-arm64.fpk`；Release 不存在时自动创建并生成说明，重新运行同名 tag 时会覆盖同名产物。
+- 推送 `vX.Y.Z` 形式的 tag 触发 `.github/workflows/release.yml`：以去掉 `v` 的版本号构建并注入二进制与 manifest，在 Release 下上传 `lumixsync-<version>-amd64.fpk` 与 `lumixsync-<version>-arm64.fpk`；两种架构在同一个 job 中依次构建；Release 不存在时自动创建并生成说明，重新运行同名 tag 时会覆盖同名产物。
 - 需要补发或重传时，在 Actions 中手动运行 `Release` 并填写已有 tag。
 ## 当前限制
 
