@@ -19,7 +19,9 @@ go test ./...
 
 构建结果分别为 `dist/lumixsync-amd64.fpk` 和 `dist/lumixsync-arm64.fpk`。按 NAS 的 CPU 架构选择，在 fnOS 应用中心手动安装；启动后从桌面打开 LUMIX Sync。应用使用统一网关，声明最低 fnOS 版本 1.1.3100（国内版），实际兼容性必须在目标设备验证；ARM64 和 x86-64 目前仅完成交叉构建，不代表目标设备兼容性已通过。
 
-本地开发可以运行 `go run ./cmd/server -listen 127.0.0.1:56680`，健康接口为 `/health`。该开发监听地址不用于 FPK 的桌面入口；FPK 使用系统统一网关 `/app/lumixsync` 和官方规范要求的 `${TRIM_APPDEST}/app.sock`，无固定 TCP 端口。Socket 按网关要求放在应用目录中，PID、锁及日志放在 `${TRIM_PKGVAR}`；服务以包用户运行，不请求共享目录权限。配对使用 SSDP 发现，不要求用户输入地址；相机必须与 NAS 网络互通，且组播不可被隔离。实验性手动同步要求先在相机上手动进入照片浏览模式，并指定应用用户可写的绝对目标目录。
+本地开发可以运行 `go run ./cmd/server -listen 127.0.0.1:56680`，健康接口为 `/health`，界面为 `/`（子页面 `/connection`、`/activity`、`/settings`）。
+
+界面为无滚动的单屏布局：顶部标签切换“总览 / 相机连接 / 同步记录”，设置放在弹窗中，底部状态条汇总当前提示。窄屏或较矮的窗口会按优先级收起相机插画、次要字段，而不是出现整页滚动；连接页卡片内部可滚动。前端按 `docs/plan/todo.md` 的约定仍是静态 HTML/CSS/少量 JavaScript，不引入独立前端服务：源码在 `internal/server/web/ui/`，Vue 3.4.38 运行时（含模板编译器）以单文件形式随二进制嵌入，许可证见 `internal/server/web/ui/VUE-LICENSE.txt`；界面只需局域网内浏览器访问，不加载任何外部资源。该开发监听地址不用于 FPK 的桌面入口；FPK 使用系统统一网关 `/app/lumixsync` 和官方规范要求的 `${TRIM_APPDEST}/app.sock`，无固定 TCP 端口。Socket 按网关要求放在应用目录中，PID、锁及日志放在 `${TRIM_PKGVAR}`；服务以包用户运行，不请求共享目录权限。配对使用 SSDP 发现，不要求用户输入地址；相机必须与 NAS 网络互通，且组播不可被隔离。实验性手动同步要求先在相机上手动进入照片浏览模式，并指定应用用户可写的绝对目标目录。
 
 ## 排障与验收
 

@@ -3,12 +3,19 @@ package server
 import (
 	"embed"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"net/http"
 	"strings"
 )
 
-//go:embed web/index.html
+//go:embed web/ui
 var assets embed.FS
+
+const (
+	uiDir   = "web/ui/"
+	uiShell = "web/ui/index.html"
+)
 
 func Handler(version string) http.Handler {
 	runtime, _ := NewRuntime(version, "")
@@ -66,23 +73,50 @@ func HandlerWithRuntime(version string, runtime *Runtime) http.Handler {
 				return
 			}
 			writeJSON(response, http.StatusOK, runtime.Diagnostics())
-		case "", "/":
+		case "", "/", "/connection", "/activity", "/settings":
 			if request.Method != http.MethodGet && request.Method != http.MethodHead {
 				methodNotAllowed(response, http.MethodGet, http.MethodHead)
 				return
 			}
-			page, err := assets.ReadFile("web/index.html")
-			if err != nil {
-				http.Error(response, "page unavailable", http.StatusInternalServerError)
+			serveAsset(response, request, uiShell)
+		default:
+			if strings.HasPrefix(path, "/ui/") {
+				if request.Method != http.MethodGet && request.Method != http.MethodHead {
+					methodNotAllowed(response, http.MethodGet, http.MethodHead)
+					return
+				}
+				serveAsset(response, request, uiDir+strings.TrimPrefix(path, "/ui/"))
 				return
 			}
-			response.Header().Set("Content-Type", "text/html; charset=utf-8")
-			response.Header().Set("X-Content-Type-Options", "nosniff")
-			_, _ = response.Write(page)
-		default:
 			http.NotFound(response, request)
 		}
 	})
+}
+
+// serveAsset serves an embedded file with an explicit content type; the shell is never cached.
+func serveAsset(response http.ResponseWriter, request *http.Request, name string) {
+	data, err := assets.ReadFile(name)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			http.Error(response, "not found", http.StatusNotFound)
+			return
+		}
+		http.Error(response, "asset unavailable", http.StatusInternalServerError)
+		return
+	}
+	contentType := "text/html; charset=utf-8"
+	if strings.HasSuffix(name, ".js") {
+		contentType = "text/javascript; charset=utf-8"
+	} else if strings.HasSuffix(name, ".css") {
+		contentType = "text/css; charset=utf-8"
+	}
+	response.Header().Set("Content-Type", contentType)
+	response.Header().Set("X-Content-Type-Options", "nosniff")
+	response.Header().Set("Cache-Control", "no-cache")
+	response.WriteHeader(http.StatusOK)
+	if request.Method != http.MethodHead {
+		_, _ = response.Write(data)
+	}
 }
 
 func handleConfig(response http.ResponseWriter, request *http.Request, runtime *Runtime) {

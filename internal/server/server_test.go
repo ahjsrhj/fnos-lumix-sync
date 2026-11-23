@@ -19,19 +19,41 @@ func TestRoutes(t *testing.T) {
 			t.Fatalf("%s: %d %s", path, response.Code, response.Body.String())
 		}
 	}
-	for _, path := range []string{"/", "/app/lumixsync", "/app/lumixsync/"} {
+	for _, path := range []string{"/", "/app/lumixsync", "/app/lumixsync/", "/app/lumixsync/connection", "/app/lumixsync/activity", "/app/lumixsync/settings", "/settings"} {
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
-		if response.Code != 200 || !strings.Contains(response.Body.String(), "照片同步功能开发中") {
+		body := response.Body.String()
+		if response.Code != 200 || !strings.Contains(body, `<script type="module" src="/ui/app.js"></script>`) || !strings.Contains(body, `<link rel="stylesheet" href="/ui/main.css">`) {
 			t.Fatalf("%s: unexpected page", path)
 		}
-		for _, element := range []string{`id="target"`, `id="sync-type"`, `id="start-task"`, `id="cancel-task"`, "尚未经过相机实机验证"} {
-			if !strings.Contains(response.Body.String(), element) {
-				t.Fatalf("%s: missing %s", path, element)
-			}
+		if contentType := response.Header().Get("Content-Type"); contentType != "text/html; charset=utf-8" {
+			t.Fatalf("%s: content type %q", path, contentType)
+		}
+	}
+	for asset, contentType := range map[string]string{
+		"/ui/app.js":                 "text/javascript; charset=utf-8",
+		"/app/lumixsync/ui/main.css": "text/css; charset=utf-8",
+		"/ui/views/board.js":         "text/javascript; charset=utf-8",
+	} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, asset, nil))
+		if response.Code != 200 || response.Header().Get("Content-Type") != contentType || response.Body.Len() == 0 {
+			t.Fatalf("%s: %d %q", asset, response.Code, response.Header().Get("Content-Type"))
+		}
+	}
+	for _, missing := range []string{"/ui/missing.js", "/app/lumixsync/ui/../../server.go"} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, missing, nil))
+		if response.Code != http.StatusNotFound {
+			t.Fatalf("%s: expected 404, got %d", missing, response.Code)
 		}
 	}
 	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/ui/app.js", nil))
+	if response.Code != http.StatusMethodNotAllowed || response.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("asset method: %d %q", response.Code, response.Header().Get("Allow"))
+	}
+	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/health", nil))
 	if response.Code != http.StatusMethodNotAllowed {
 		t.Fatal(response.Code)
