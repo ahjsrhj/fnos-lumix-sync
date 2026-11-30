@@ -11,6 +11,20 @@ import SettingsModal from './views/settings.js'
 
 const routes = { board: '/', gallery: '/gallery', connection: '/connection', activity: '/activity', settings: '/settings' }
 
+function basePath() {
+  return location.pathname
+    .replace(/\/(gallery|connection|activity|settings)\/?$/, '')
+    .replace(/\/+$/, '')
+}
+
+function routeHref(view) {
+  const base = basePath()
+  if (routes[view] === '/') {
+    return base || '/'
+  }
+  return `${base}${routes[view]}`
+}
+
 function viewFromLocation() {
   const path = location.pathname.replace(/\/+$/, '')
   return Object.keys(routes).find((key) => path.endsWith(routes[key]) && routes[key] !== '/') || 'board'
@@ -19,12 +33,7 @@ function viewFromLocation() {
 function pushView(view) {
   ui.view = view
   try {
-    if (routes[view] === '/') {
-      const root = location.pathname.replace(/\/(gallery|connection|activity|settings)\/?$/, '')
-      history.pushState({ view }, '', root || '/')
-    } else {
-      history.pushState({ view }, '', routes[view])
-    }
+    history.pushState({ view }, '', routeHref(view))
   } catch (error) {
     // Embedded contexts without history access keep the in-memory view switch.
   }
@@ -95,7 +104,7 @@ const App = {
     }
     const openSettings = () => {
       ui.modal = 'settings'
-      try { history.pushState({ view: 'settings' }, '', routes.settings) } catch (error) { /* ignore */ }
+      try { history.pushState({ view: 'settings' }, '', routeHref('settings')) } catch (error) { /* ignore */ }
     }
     const onPop = () => { ui.view = viewFromLocation() }
     const onKey = (event) => { if (event.key === 'Escape' && ui.modal) closeSettings() }

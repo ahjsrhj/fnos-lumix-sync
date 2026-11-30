@@ -67,7 +67,11 @@ func main() {
 		log.Fatal(err)
 	}
 	defer runtime.Close()
-	service := &http.Server{Handler: server.HandlerWithRuntime(version, runtime), ReadHeaderTimeout: 5 * time.Second}
+	basePath := ""
+	if *socket != "" {
+		basePath = "/app/lumixsync"
+	}
+	service := &http.Server{Handler: server.HandlerWithBasePath(version, runtime, basePath), ReadHeaderTimeout: 5 * time.Second}
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)
 	go func() {

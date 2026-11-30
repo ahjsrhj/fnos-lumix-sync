@@ -3,7 +3,7 @@ const { reactive } = window.Vue
 
 const base = location.pathname
   .replace(/\/(gallery|connection|activity|settings)\/?$/, '')
-  .replace(/\/$/, '')
+  .replace(/\/+$/, '')
 
 export function useLumixApi() {
   const config = reactive({ cameraAddress: '', discoveryMethod: 'manual', targetDirectory: '', syncType: 'photos', concurrency: 1 })

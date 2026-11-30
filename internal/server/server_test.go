@@ -19,16 +19,52 @@ func TestRoutes(t *testing.T) {
 			t.Fatalf("%s: %d %s", path, response.Code, response.Body.String())
 		}
 	}
-	for _, path := range []string{"/", "/app/lumixsync", "/app/lumixsync/", "/app/lumixsync/connection", "/app/lumixsync/activity", "/app/lumixsync/settings", "/settings"} {
+	for _, path := range []string{"/", "/gallery", "/settings"} {
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
 		body := response.Body.String()
-		if response.Code != 200 || !strings.Contains(body, `<script type="module" src="/ui/app.js"></script>`) || !strings.Contains(body, `<link rel="stylesheet" href="/ui/main.css">`) {
-			t.Fatalf("%s: unexpected page", path)
+		if response.Code != 200 || !strings.Contains(body, `<script type="module" src="/ui/app.js"></script>`) || !strings.Contains(body, `<link rel="stylesheet" href="/ui/main.css">`) || !strings.Contains(body, `<script src="/ui/vue.global.prod.js"></script>`) {
+			t.Fatalf("%s: unexpected root page: %s", path, body)
 		}
 		if contentType := response.Header().Get("Content-Type"); contentType != "text/html; charset=utf-8" {
 			t.Fatalf("%s: content type %q", path, contentType)
 		}
+	}
+	for _, path := range []string{"/app/lumixsync", "/app/lumixsync/", "/app/lumixsync/gallery", "/app/lumixsync/connection", "/app/lumixsync/activity", "/app/lumixsync/settings"} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		body := response.Body.String()
+		if response.Code != 200 || !strings.Contains(body, `<script type="module" src="/app/lumixsync/ui/app.js"></script>`) || !strings.Contains(body, `<link rel="stylesheet" href="/app/lumixsync/ui/main.css">`) || !strings.Contains(body, `<script src="/app/lumixsync/ui/vue.global.prod.js"></script>`) {
+			t.Fatalf("%s: unexpected prefixed page: %s", path, body)
+		}
+		if contentType := response.Header().Get("Content-Type"); contentType != "text/html; charset=utf-8" {
+			t.Fatalf("%s: content type %q", path, contentType)
+		}
+	}
+	// When running behind fnOS Unix socket gateway with stripped prefix, defaultBasePath still scopes assets.
+	socketHandler := HandlerWithBasePath("test-version", nil, "/app/lumixsync")
+	for _, path := range []string{"/", "/gallery", "/app/lumixsync", "/app/lumixsync/"} {
+		response := httptest.NewRecorder()
+		socketHandler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		body := response.Body.String()
+		if response.Code != 200 || !strings.Contains(body, `href="/app/lumixsync/ui/main.css"`) || !strings.Contains(body, `src="/app/lumixsync/ui/vue.global.prod.js"`) || !strings.Contains(body, `src="/app/lumixsync/ui/app.js"`) {
+			t.Fatalf("socket %s: unexpected page: %s", path, body)
+		}
+	}
+	// X-Forwarded-Prefix overrides the asset prefix (and rejects unsafe values).
+	forwardedReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	forwardedReq.Header.Set("X-Forwarded-Prefix", "/custom/lumixsync/")
+	forwardedResp := httptest.NewRecorder()
+	handler.ServeHTTP(forwardedResp, forwardedReq)
+	if !strings.Contains(forwardedResp.Body.String(), `href="/custom/lumixsync/ui/main.css"`) {
+		t.Fatalf("forwarded prefix not applied: %s", forwardedResp.Body.String())
+	}
+	unsafeReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	unsafeReq.Header.Set("X-Forwarded-Prefix", `/"><script>alert(1)</script>`)
+	unsafeResp := httptest.NewRecorder()
+	handler.ServeHTTP(unsafeResp, unsafeReq)
+	if !strings.Contains(unsafeResp.Body.String(), `href="/ui/main.css"`) {
+		t.Fatalf("unsafe forwarded prefix was not ignored: %s", unsafeResp.Body.String())
 	}
 	for asset, contentType := range map[string]string{
 		"/ui/app.js":                 "text/javascript; charset=utf-8",

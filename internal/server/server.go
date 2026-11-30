@@ -14,8 +14,9 @@ import (
 var assets embed.FS
 
 const (
-	uiDir   = "web/ui/"
-	uiShell = "web/ui/index.html"
+	uiDir         = "web/ui/"
+	uiShell       = "web/ui/index.html"
+	gatewayPrefix = "/app/lumixsync"
 )
 
 func Handler(version string) http.Handler {
@@ -24,11 +25,21 @@ func Handler(version string) http.Handler {
 }
 
 func HandlerWithRuntime(version string, runtime *Runtime) http.Handler {
+	return HandlerWithBasePath(version, runtime, "")
+}
+
+func HandlerWithBasePath(version string, runtime *Runtime, defaultBasePath string) http.Handler {
 	if runtime == nil {
 		runtime, _ = NewRuntime(version, "")
 	}
+	defaultBasePath = sanitizeBasePath(defaultBasePath)
 	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
-		path := strings.TrimPrefix(request.URL.Path, "/app/lumixsync")
+		rawPath := request.URL.Path
+		hasGatewayPrefix := rawPath == gatewayPrefix || strings.HasPrefix(rawPath, gatewayPrefix+"/")
+		path := rawPath
+		if hasGatewayPrefix {
+			path = strings.TrimPrefix(rawPath, gatewayPrefix)
+		}
 		if path == "/health" {
 			if request.Method != http.MethodGet && request.Method != http.MethodHead {
 				response.Header().Set("Allow", "GET, HEAD")
@@ -83,7 +94,7 @@ func HandlerWithRuntime(version string, runtime *Runtime) http.Handler {
 				methodNotAllowed(response, http.MethodGet, http.MethodHead)
 				return
 			}
-			serveAsset(response, request, uiShell)
+			serveShell(response, request, resolveBasePath(request, hasGatewayPrefix, defaultBasePath))
 		default:
 			if strings.HasPrefix(path, "/ui/") {
 				if request.Method != http.MethodGet && request.Method != http.MethodHead {
@@ -96,6 +107,62 @@ func HandlerWithRuntime(version string, runtime *Runtime) http.Handler {
 			http.NotFound(response, request)
 		}
 	})
+}
+
+func resolveBasePath(request *http.Request, hasGatewayPrefix bool, defaultBasePath string) string {
+	forwarded := sanitizeBasePath(request.Header.Get("X-Forwarded-Prefix"))
+	if forwarded != "" {
+		if hasGatewayPrefix && !strings.HasSuffix(forwarded, gatewayPrefix) {
+			return forwarded + gatewayPrefix
+		}
+		return forwarded
+	}
+	if hasGatewayPrefix {
+		return gatewayPrefix
+	}
+	return defaultBasePath
+}
+
+func sanitizeBasePath(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" || value == "/" {
+		return ""
+	}
+	if !strings.HasPrefix(value, "/") || strings.Contains(value, "..") {
+		return ""
+	}
+	for _, r := range value {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '/' || r == '-' || r == '_') {
+			return ""
+		}
+	}
+	return strings.TrimRight(value, "/")
+}
+
+// serveShell renders the embedded HTML shell with static asset URLs scoped to the active gateway base path.
+func serveShell(response http.ResponseWriter, request *http.Request, basePath string) {
+	data, err := assets.ReadFile(uiShell)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			http.Error(response, "not found", http.StatusNotFound)
+			return
+		}
+		http.Error(response, "asset unavailable", http.StatusInternalServerError)
+		return
+	}
+	if basePath != "" {
+		html := string(data)
+		html = strings.ReplaceAll(html, `href="/ui/`, `href="`+basePath+`/ui/`)
+		html = strings.ReplaceAll(html, `src="/ui/`, `src="`+basePath+`/ui/`)
+		data = []byte(html)
+	}
+	response.Header().Set("Content-Type", "text/html; charset=utf-8")
+	response.Header().Set("X-Content-Type-Options", "nosniff")
+	response.Header().Set("Cache-Control", "no-cache")
+	response.WriteHeader(http.StatusOK)
+	if request.Method != http.MethodHead {
+		_, _ = response.Write(data)
+	}
 }
 
 // serveAsset serves an embedded file with an explicit content type; the shell is never cached.
