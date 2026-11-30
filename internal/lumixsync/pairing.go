@@ -16,11 +16,32 @@ import (
 	"time"
 )
 
-const clientIDPrefix = "4D454930-0100-1000-8001-"
+const (
+	clientIDPrefix = "4D454930-0100-1000-8001-"
+	// defaultPairingKey matches LUMIX Sync N5/o.b(): when key == 0, -1875740628 (0x9032782C) is used.
+	defaultPairingKey uint32 = 0x9032782C
+	accctrlMaxRetries        = 5
+)
+
+var (
+	ErrUserRefused      = errors.New("camera user refused pairing")
+	ErrOthersRequesting = errors.New("another device is requesting pairing with the camera")
+	ErrPairingRejected  = errors.New("camera rejected pairing")
+	ErrUnsupported      = errors.New("camera does not support encrypted pairing")
+)
+
+type PairingMode int
+
+const (
+	PairingModeAuto PairingMode = iota
+	PairingModeEncrypted
+	PairingModeLegacy
+)
 
 type Client struct {
-	base *url.URL
-	http *http.Client
+	base       *url.URL
+	http       *http.Client
+	retryDelay time.Duration
 }
 
 func NewClient(base string, transport *http.Client) (*Client, error) {
@@ -33,7 +54,7 @@ func NewClient(base string, transport *http.Client) (*Client, error) {
 	}
 	client := *transport
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &Client{base: parsed, http: &client}, nil
+	return &Client{base: parsed, http: &client, retryDelay: time.Second}, nil
 }
 
 func NewClientID() (string, error) {
@@ -45,6 +66,9 @@ func NewClientID() (string, error) {
 }
 
 func encodeValue(value string, key uint32) string {
+	if key == 0 {
+		key = defaultPairingKey
+	}
 	data := []byte(value)
 	for len(data)%4 != 0 {
 		data = append(data, 0xff)
@@ -56,48 +80,174 @@ func encodeValue(value string, key uint32) string {
 	return hex.EncodeToString(result)
 }
 
+// encodeLegacyName reproduces LUMIX Sync N5/l.d0() RFC 3986 percent-encoding for legacy req_acc.
+func encodeLegacyName(value string) string {
+	var builder strings.Builder
+	for _, b := range []byte(value) {
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~' {
+			builder.WriteByte(b)
+		} else {
+			fmt.Fprintf(&builder, "%%%02X", b)
+		}
+	}
+	return builder.String()
+}
+
 type Pairing struct {
-	client     *Client
-	key        uint32
-	id         string
-	name       string
-	cameraName string
+	client      *Client
+	mode        PairingMode
+	key         uint32
+	id          string
+	name        string
+	encodedID   string
+	encodedName string
+	cameraName  string
 }
 
 type PairingResult struct {
-	State   string
-	Message string
-	Session string
+	State      string
+	Message    string
+	Session    string
+	CameraName string
+	Mode       string
 }
 
-func (client *Client) Begin(ctx context.Context, id, name, cameraName string) (*Pairing, error) {
+func validateIdentity(id, name string) error {
 	if !strings.HasPrefix(id, clientIDPrefix) || len(id) != len(clientIDPrefix)+12 {
-		return nil, errors.New("invalid client ID")
+		return errors.New("invalid client ID")
 	}
 	if _, err := hex.DecodeString(id[len(clientIDPrefix):]); err != nil {
-		return nil, errors.New("invalid client ID")
+		return errors.New("invalid client ID")
 	}
 	if name == "" || len(name) > 64 {
-		return nil, errors.New("invalid client name")
+		return errors.New("invalid client name")
 	}
 	for _, char := range name {
 		if char < 0x20 || char > 0x7e {
-			return nil, errors.New("client name must be printable ASCII")
+			return errors.New("client name must be printable ASCII")
 		}
 	}
-	body, err := client.get(ctx, url.Values{"mode": {"accctrl"}, "type": {"req_acc_g"}}, "")
-	if err != nil {
+	return nil
+}
+
+func parseXMLResult(body string) (string, bool) {
+	trimmed := strings.TrimSpace(body)
+	if !strings.HasPrefix(trimmed, "<") {
+		return "", false
+	}
+	var reply struct {
+		Result string `xml:"result"`
+	}
+	if err := xml.Unmarshal([]byte(trimmed), &reply); err != nil {
+		return "", false
+	}
+	result := strings.TrimSpace(reply.Result)
+	if result == "" {
+		return "", false
+	}
+	return result, true
+}
+
+func (client *Client) requestPairingKey(ctx context.Context) (uint32, error) {
+	delay := client.retryDelay
+	if delay <= 0 {
+		delay = time.Second
+	}
+	for attempt := 0; attempt < accctrlMaxRetries; attempt++ {
+		body, err := client.get(ctx, "mode=accctrl&type=req_acc_g", "")
+		if err != nil {
+			return 0, err
+		}
+		if xmlRes, ok := parseXMLResult(body); ok {
+			if strings.EqualFold(xmlRes, "err_busy") || strings.EqualFold(xmlRes, "err_reject") {
+				if attempt+1 < accctrlMaxRetries {
+					select {
+					case <-ctx.Done():
+						return 0, ctx.Err()
+					case <-time.After(delay):
+						continue
+					}
+				}
+				return 0, errors.New("camera is busy during pairing key negotiation")
+			}
+			if strings.EqualFold(xmlRes, "err_non_support") {
+				return 0, ErrUnsupported
+			}
+			return 0, errors.New("camera did not provide a pairing key")
+		}
+		fields := strings.Split(strings.TrimSpace(body), ",")
+		if len(fields) < 2 || !strings.EqualFold(strings.TrimSpace(fields[0]), "ok") {
+			if len(fields) >= 1 && strings.EqualFold(strings.TrimSpace(fields[0]), "err_non_support") {
+				return 0, ErrUnsupported
+			}
+			return 0, errors.New("camera did not provide a pairing key")
+		}
+		key, err := strconv.ParseUint(strings.TrimSpace(fields[1]), 16, 32)
+		if err != nil {
+			return 0, errors.New("invalid camera pairing key")
+		}
+		return uint32(key), nil
+	}
+	return 0, errors.New("camera did not provide a pairing key")
+}
+
+func (client *Client) Begin(ctx context.Context, id, name, cameraName string) (*Pairing, error) {
+	return client.beginWithMode(ctx, id, name, cameraName, PairingModeAuto)
+}
+
+func (client *Client) BeginForDevice(ctx context.Context, id, name string, device Device) (*Pairing, error) {
+	mode := PairingModeAuto
+	if strings.TrimSpace(device.Capability) != "" {
+		if device.SupportsEncryptedPairing() {
+			mode = PairingModeEncrypted
+		} else {
+			mode = PairingModeLegacy
+		}
+	}
+	return client.beginWithMode(ctx, id, name, device.Name, mode)
+}
+
+func (client *Client) beginWithMode(ctx context.Context, id, name, cameraName string, mode PairingMode) (*Pairing, error) {
+	if err := validateIdentity(id, name); err != nil {
 		return nil, err
 	}
-	fields := strings.Split(strings.TrimSpace(body), ",")
-	if len(fields) < 2 || fields[0] != "ok" {
-		return nil, errors.New("camera did not provide a pairing key")
+	if mode == PairingModeLegacy {
+		return &Pairing{
+			client:      client,
+			mode:        PairingModeLegacy,
+			id:          id,
+			name:        name,
+			encodedID:   id,
+			encodedName: encodeLegacyName(name),
+			cameraName:  cameraName,
+		}, nil
 	}
-	key, err := strconv.ParseUint(strings.TrimSpace(fields[1]), 16, 32)
+	key, err := client.requestPairingKey(ctx)
 	if err != nil {
-		return nil, errors.New("invalid camera pairing key")
+		if mode == PairingModeAuto && errors.Is(err, ErrUnsupported) {
+			return &Pairing{
+				client:      client,
+				mode:        PairingModeLegacy,
+				id:          id,
+				name:        name,
+				encodedID:   id,
+				encodedName: encodeLegacyName(name),
+				cameraName:  cameraName,
+			}, nil
+		}
+		return nil, err
 	}
-	return &Pairing{client: client, key: uint32(key), id: id, name: name, cameraName: cameraName}, nil
+	// Matches LUMIX Sync service/c.u(): req_acc_e encrypts the raw device name (NOT URL-encoded).
+	return &Pairing{
+		client:      client,
+		mode:        PairingModeEncrypted,
+		key:         key,
+		id:          id,
+		name:        name,
+		encodedID:   encodeValue(id, key),
+		encodedName: encodeValue(name, key),
+		cameraName:  cameraName,
+	}, nil
 }
 
 func normalizePairingFields(response, cameraName string) []string {
@@ -120,48 +270,111 @@ func normalizePairingFields(response, cameraName string) []string {
 }
 
 func (pairing *Pairing) Poll(ctx context.Context) (PairingResult, error) {
-	body, err := pairing.client.get(ctx, url.Values{"mode": {"accctrl"}, "type": {"req_acc_e"}, "value": {encodeValue(pairing.id, pairing.key)}, "value2": {encodeValue(pairing.name, pairing.key)}}, "")
+	reqType := "req_acc_e"
+	if pairing.mode == PairingModeLegacy {
+		reqType = "req_acc"
+	}
+	rawQuery := fmt.Sprintf("mode=accctrl&type=%s&value=%s&value2=%s", reqType, pairing.encodedID, pairing.encodedName)
+	body, err := pairing.client.get(ctx, rawQuery, "")
 	if err != nil {
 		return PairingResult{}, err
 	}
-	fields := normalizePairingFields(body, pairing.cameraName)
-	switch fields[0] {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return PairingResult{}, errors.New("camera returned an empty pairing response")
+	}
+	if xmlRes, ok := parseXMLResult(trimmed); ok {
+		if strings.EqualFold(xmlRes, "err_busy") {
+			return PairingResult{State: "pending"}, nil
+		}
+		return PairingResult{}, ErrPairingRejected
+	}
+	fields := normalizePairingFields(trimmed, pairing.cameraName)
+	switch strings.ToLower(strings.TrimSpace(fields[0])) {
 	case "ok":
-		var session string
-		if len(fields) >= 5 {
-			session = fields[4]
-		} else if len(fields) == 2 {
-			session = fields[1]
+		var session, camName, camMode string
+		switch {
+		case len(fields) >= 5:
+			camName = strings.TrimSpace(fields[1])
+			camMode = strings.TrimSpace(fields[2])
+			session = strings.TrimSpace(fields[4])
+			if session == "" {
+				return PairingResult{}, errors.New("camera returned an empty session")
+			}
+		case len(fields) == 4:
+			// Matches LUMIX Sync service/c.T(): older cameras return 4 fields without a session token.
+			camName = strings.TrimSpace(fields[1])
+			camMode = strings.TrimSpace(fields[2])
+		case len(fields) == 2:
+			session = strings.TrimSpace(fields[1])
+			if session == "" {
+				return PairingResult{}, errors.New("camera returned an empty session")
+			}
+		default:
+			return PairingResult{}, errors.New("camera returned an invalid pairing response")
 		}
-		if session == "" {
-			return PairingResult{}, errors.New("camera returned an empty session")
-		}
-		return PairingResult{State: "connected", Session: session}, nil
+		return PairingResult{
+			State:      "connected",
+			Session:    session,
+			CameraName: camName,
+			Mode:       camMode,
+		}, nil
 	case "ok_under_research":
 		if len(fields) < 2 {
 			return PairingResult{}, errors.New("camera returned an invalid confirmation response")
 		}
-		return PairingResult{State: "awaiting_confirmation", Message: fields[1]}, nil
+		return PairingResult{State: "awaiting_confirmation", Message: strings.TrimSpace(fields[1])}, nil
 	case "ok_under_research_no_msg":
 		return PairingResult{State: "pending"}, nil
+	case "err_user_refused":
+		return PairingResult{}, ErrUserRefused
+	case "err_others_requesting":
+		return PairingResult{}, ErrOthersRequesting
 	default:
-		return PairingResult{}, errors.New("camera rejected pairing")
+		return PairingResult{}, ErrPairingRejected
 	}
 }
 
+// Cancel sends req_acc_can matching LUMIX Sync service/c.c(str), dismissing any pending confirmation dialog on the camera.
+func (pairing *Pairing) Cancel(ctx context.Context) error {
+	if pairing == nil || pairing.client == nil || pairing.encodedID == "" {
+		return nil
+	}
+	rawQuery := fmt.Sprintf("mode=accctrl&type=req_acc_can&value=%s", pairing.encodedID)
+	_, err := pairing.client.get(ctx, rawQuery, "")
+	return err
+}
+
 func (client *Client) GetState(ctx context.Context, session string) (string, error) {
-	if session == "" || strings.ContainsAny(session, "\r\n") {
+	if strings.ContainsAny(session, "\r\n") {
 		return "", errors.New("invalid session")
 	}
-	body, err := client.get(ctx, url.Values{"mode": {"getstate"}}, session)
+	body, err := client.get(ctx, "mode=getstate", session)
 	if err != nil {
 		return "", err
 	}
 	var state struct {
 		Result string `xml:"result"`
 	}
-	if xml.Unmarshal([]byte(body), &state) != nil || strings.TrimSpace(state.Result) != "ok" {
+	if xml.Unmarshal([]byte(body), &state) != nil || !strings.EqualFold(strings.TrimSpace(state.Result), "ok") {
 		return "", errors.New("camera rejected state request")
+	}
+	return body, nil
+}
+
+func (client *Client) GetCapability(ctx context.Context, session string) (string, error) {
+	if strings.ContainsAny(session, "\r\n") {
+		return "", errors.New("invalid session")
+	}
+	body, err := client.get(ctx, "mode=getinfo&type=capability", session)
+	if err != nil {
+		return "", err
+	}
+	var reply struct {
+		Result string `xml:"result"`
+	}
+	if xml.Unmarshal([]byte(body), &reply) != nil || !strings.EqualFold(strings.TrimSpace(reply.Result), "ok") {
+		return "", errors.New("camera rejected capability request")
 	}
 	return body, nil
 }
@@ -170,23 +383,140 @@ func (client *Client) EnterPlayback(ctx context.Context, session string) error {
 	if session == "" || strings.ContainsAny(session, "\r\n") {
 		return errors.New("invalid session")
 	}
-	body, err := client.get(ctx, url.Values{"mode": {"camcmd"}, "value": {"playmode"}}, session)
-	if err != nil {
-		return err
-	}
-	var reply struct {
-		Result string `xml:"result"`
-	}
-	if xml.Unmarshal([]byte(body), &reply) != nil || strings.TrimSpace(reply.Result) != "ok" {
-		return errors.New("camera rejected playback mode")
-	}
-	return nil
+	return client.enterPlayback(ctx, session)
 }
 
-func (client *Client) get(ctx context.Context, values url.Values, session string) (string, error) {
+func (client *Client) enterPlayback(ctx context.Context, session string) error {
+	if strings.ContainsAny(session, "\r\n") {
+		return errors.New("invalid session")
+	}
+	delay := client.retryDelay
+	if delay <= 0 {
+		delay = time.Second
+	}
+	for attempt := 0; attempt < accctrlMaxRetries; attempt++ {
+		body, err := client.get(ctx, "mode=camcmd&value=playmode", session)
+		if err != nil {
+			return err
+		}
+		var reply struct {
+			Result string `xml:"result"`
+		}
+		if xml.Unmarshal([]byte(body), &reply) != nil {
+			return errors.New("camera rejected playback mode")
+		}
+		res := strings.TrimSpace(reply.Result)
+		if strings.EqualFold(res, "ok") || strings.EqualFold(res, "wifi_reset") {
+			return nil
+		}
+		if strings.EqualFold(res, "err_busy") && attempt+1 < accctrlMaxRetries {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+				continue
+			}
+		}
+		if res != "" {
+			return fmt.Errorf("camera rejected playback mode: %s", res)
+		}
+		return errors.New("camera rejected playback mode")
+	}
+	return errors.New("camera busy entering playback mode")
+}
+
+type ContentInfo struct {
+	Total           int
+	CurrentPosition int
+	Busy            bool
+}
+
+// GetContentInfo calls GET /cam.cgi?mode=get_content_info (matching LUMIX Sync B5/a.z()).
+func (client *Client) GetContentInfo(ctx context.Context, session, objectID string) (ContentInfo, error) {
+	if strings.ContainsAny(session, "\r\n") {
+		return ContentInfo{}, errors.New("invalid session")
+	}
+	rawQuery := "mode=get_content_info"
+	if objectID != "" && objectID != "0" {
+		rawQuery += "&value=" + url.QueryEscape(objectID)
+	}
+	body, err := client.get(ctx, rawQuery, session)
+	if err != nil {
+		return ContentInfo{}, err
+	}
+	var reply struct {
+		Result          string `xml:"result"`
+		TotalContent    string `xml:"total_content_number"`
+		CurrentPosition string `xml:"current_position"`
+	}
+	if xml.Unmarshal([]byte(body), &reply) != nil {
+		return ContentInfo{}, errors.New("invalid content info response")
+	}
+	res := strings.TrimSpace(reply.Result)
+	if strings.EqualFold(res, "err_busy") {
+		return ContentInfo{Total: -1, Busy: true}, nil
+	}
+	if !strings.EqualFold(res, "ok") {
+		if strings.EqualFold(res, "err_non_support") || strings.EqualFold(res, "err_param") {
+			return ContentInfo{}, ErrUnsupported
+		}
+		return ContentInfo{}, fmt.Errorf("camera content info failed: %s", res)
+	}
+	totalText := strings.TrimSpace(reply.TotalContent)
+	if totalText == "" || totalText == "4294967295" || totalText == "-1" {
+		return ContentInfo{Total: -1, Busy: true}, nil
+	}
+	total, err := strconv.Atoi(totalText)
+	if err != nil || total < 0 {
+		return ContentInfo{Total: -1, Busy: true}, nil
+	}
+	pos := -1
+	if posText := strings.TrimSpace(reply.CurrentPosition); posText != "" {
+		if parsed, convErr := strconv.Atoi(posText); convErr == nil {
+			pos = parsed
+		}
+	}
+	return ContentInfo{Total: total, CurrentPosition: pos, Busy: false}, nil
+}
+
+// EnsurePlaybackReady mirrors LUMIX Sync A5/a.l():
+// 1) mode=camcmd&value=playmode, 2) mode=getstate, 3) poll mode=get_content_info until media DB is ready.
+func (client *Client) EnsurePlaybackReady(ctx context.Context, session string) error {
+	if err := client.enterPlayback(ctx, session); err != nil {
+		return err
+	}
+	delay := client.retryDelay
+	if delay <= 0 {
+		delay = time.Second
+	}
+	// Poll get_content_info until total_content_number is populated (matches A5/a.java:1002-1020).
+	const maxInfoAttempts = 15
+	for attempt := 0; attempt < maxInfoAttempts; attempt++ {
+		info, err := client.GetContentInfo(ctx, session, "")
+		if err != nil {
+			if errors.Is(err, ErrUnsupported) {
+				return nil
+			}
+			return err
+		}
+		if !info.Busy {
+			return nil
+		}
+		if attempt+1 < maxInfoAttempts {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+	}
+	return errors.New("camera media database did not become ready in time")
+}
+
+func (client *Client) get(ctx context.Context, rawQuery string, session string) (string, error) {
 	endpoint := *client.base
 	endpoint.Path = "/cam.cgi"
-	endpoint.RawQuery = values.Encode()
+	endpoint.RawQuery = rawQuery
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
 		return "", errors.New("cannot create camera request")

@@ -39,22 +39,48 @@ type GalleryPage struct {
 	TotalMatches   int
 }
 
+type UPnPError struct {
+	HTTPStatus  int
+	Code        int
+	Description string
+}
+
+func (e *UPnPError) Error() string {
+	if e.Code > 0 {
+		return fmt.Sprintf("gallery returned HTTP %d (UPnP %d: %s)", e.HTTPStatus, e.Code, e.Description)
+	}
+	return fmt.Sprintf("gallery returned HTTP %d", e.HTTPStatus)
+}
+
 type GalleryClient struct {
-	origin *url.URL
-	client *http.Client
+	origin      *url.URL
+	controlPath string
+	client      *http.Client
 }
 
 func NewGalleryClient(origin string, client *http.Client) (*GalleryClient, error) {
+	return NewGalleryClientWithPath(origin, "/Server0/CDS_control", client)
+}
+
+func NewGalleryClientWithPath(origin, controlPath string, client *http.Client) (*GalleryClient, error) {
 	parsed, err := url.Parse(origin)
 	if err != nil || parsed.Scheme != "http" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
 		return nil, errors.New("invalid camera origin")
+	}
+	path := "/Server0/CDS_control"
+	if trimmed := strings.TrimSpace(controlPath); trimmed != "" {
+		if strings.HasPrefix(trimmed, "/") {
+			path = trimmed
+		} else if parsedControl, parseErr := url.Parse(trimmed); parseErr == nil && parsedControl.Path != "" && strings.EqualFold(parsedControl.Host, parsed.Host) {
+			path = parsedControl.Path
+		}
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
 	copyClient := *client
 	copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &GalleryClient{origin: parsed, client: &copyClient}, nil
+	return &GalleryClient{origin: parsed, controlPath: path, client: &copyClient}, nil
 }
 
 func (gallery *GalleryClient) Browse(ctx context.Context, objectID string, start, count int) (GalleryPage, error) {
@@ -67,7 +93,7 @@ func (gallery *GalleryClient) Browse(ctx context.Context, objectID string, start
 	}
 	body := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:Browse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1" xmlns:pana="urn:schemas-panasonic-com:pana"><ObjectID>%s</ObjectID><BrowseFlag>BrowseDirectChildren</BrowseFlag><Filter>*</Filter><StartingIndex>%d</StartingIndex><RequestedCount>%d</RequestedCount><SortCriteria></SortCriteria><pana:X_FromCP>LumixLink2.0</pana:X_FromCP></u:Browse></s:Body></s:Envelope>`, escaped.String(), start, count)
 	endpoint := *gallery.origin
-	endpoint.Path = "/Server0/CDS_control"
+	endpoint.Path = gallery.controlPath
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), strings.NewReader(body))
 	if err != nil {
 		return GalleryPage{}, errors.New("invalid gallery request")
@@ -82,7 +108,25 @@ func (gallery *GalleryClient) Browse(ctx context.Context, objectID string, start
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return GalleryPage{}, fmt.Errorf("gallery returned HTTP %d", response.StatusCode)
+		errBody, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		upnpErr := &UPnPError{HTTPStatus: response.StatusCode}
+		var fault struct {
+			Body struct {
+				Fault struct {
+					Detail struct {
+						Error struct {
+							Code        int    `xml:"errorCode"`
+							Description string `xml:"errorDescription"`
+						} `xml:"UPnPError"`
+					} `xml:"detail"`
+				} `xml:"Fault"`
+			} `xml:"Body"`
+		}
+		if xml.Unmarshal(errBody, &fault) == nil && fault.Body.Fault.Detail.Error.Code > 0 {
+			upnpErr.Code = fault.Body.Fault.Detail.Error.Code
+			upnpErr.Description = strings.TrimSpace(fault.Body.Fault.Detail.Error.Description)
+		}
+		return GalleryPage{}, upnpErr
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, 4<<20+1))
 	if err != nil || len(data) > 4<<20 {

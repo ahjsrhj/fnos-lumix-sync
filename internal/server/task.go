@@ -3,8 +3,9 @@ package server
 import (
 	"context"
 	"errors"
-	"net"
+	"log"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"fnos-lumix-sync/internal/lumixsync"
@@ -12,13 +13,46 @@ import (
 	"fnos-lumix-sync/internal/syncsource"
 )
 
+type TaskOptions struct {
+	Mode    string   `json:"mode,omitempty"`
+	ItemIDs []string `json:"itemIds,omitempty"`
+}
+
 type cameraSession struct {
-	device lumixsync.Device
-	token  string
+	device         lumixsync.Device
+	token          string
+	sessionless    bool
+	syncMode       string
+	selectedIDs    map[string]bool
+	preloadedItems []lumixsync.GalleryItem
 }
 type taskRunner func(context.Context, Config, cameraSession, string, func(syncengine.Progress)) (syncengine.Progress, error)
 
 func (runtime *Runtime) StartTask() error {
+	return runtime.StartTaskWithOptions(TaskOptions{})
+}
+
+func (runtime *Runtime) StartTaskWithOptions(options TaskOptions) error {
+	mode := strings.TrimSpace(options.Mode)
+	if mode == "" {
+		mode = "incremental"
+	}
+	if mode != "incremental" && mode != "full" && mode != "selected" {
+		return errors.New("sync mode must be incremental, full, or selected")
+	}
+	var selected map[string]bool
+	if mode == "selected" {
+		selected = make(map[string]bool, len(options.ItemIDs))
+		for _, id := range options.ItemIDs {
+			trimmed := strings.TrimSpace(id)
+			if trimmed != "" {
+				selected[trimmed] = true
+			}
+		}
+		if len(selected) == 0 {
+			return errors.New("please select at least one photo to sync")
+		}
+	}
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
 	if runtime.task.State == "running" {
@@ -27,7 +61,7 @@ func (runtime *Runtime) StartTask() error {
 	if runtime.pairCancel != nil {
 		return errors.New("pairing is in progress")
 	}
-	if runtime.camera == nil || runtime.camera.token == "" || runtime.camera.device.UDN == "" {
+	if runtime.camera == nil || (!runtime.camera.sessionless && runtime.camera.token == "") || runtime.camera.device.UDN == "" {
 		return errors.New("a camera session is required")
 	}
 	if runtime.config.TargetDirectory == "" || runtime.configPath == "" {
@@ -37,6 +71,13 @@ func (runtime *Runtime) StartTask() error {
 	runtime.cancel = cancel
 	runtime.task = TaskStatus{State: "running", StartedAt: time.Now().UTC()}
 	config, camera := runtime.config, *runtime.camera
+	camera.syncMode = mode
+	camera.selectedIDs = selected
+	if mode == "selected" {
+		if preloaded, ok := runtime.lookupCachedGalleryItems(runtime.pairRun, selected); ok {
+			camera.preloadedItems = preloaded
+		}
+	}
 	statePath := filepath.Join(filepath.Dir(runtime.configPath), "sync-state.json")
 	go runtime.executeTask(ctx, config, camera, statePath)
 	return nil
@@ -64,25 +105,54 @@ func (runtime *Runtime) executeTask(ctx context.Context, config Config, camera c
 		runtime.task.State = "cancelled"
 	case err != nil || progress.Failed > 0:
 		runtime.task.State = "failed"
-		runtime.task.LastError = "同步失败；请检查相机状态、网络与目标目录。"
+		if err != nil {
+			log.Printf("sync task failed (mode=%s discovered=%d completed=%d failed=%d): %s", camera.syncMode, progress.Discovered, progress.Completed, progress.Failed, sanitizeLogError(err, camera.token))
+		}
+		runtime.task.LastError = friendlyTaskError(err)
 	default:
 		runtime.task.State = "completed"
 	}
 }
 
-func runCameraTask(ctx context.Context, config Config, camera cameraSession, statePath string, update func(syncengine.Progress)) (syncengine.Progress, error) {
-	ip := net.ParseIP(camera.device.Address)
-	if ip == nil {
-		return syncengine.Progress{}, errors.New("invalid camera IP")
+func friendlyTaskError(err error) string {
+	if err == nil {
+		return "同步失败；请检查相机状态、网络与目标目录。"
 	}
-	cameraClient, err := lumixsync.NewClient("http://"+net.JoinHostPort(ip.String(), "80"), nil)
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "HTTP 403"):
+		return "同步失败：相机会话已过期或被拒绝（HTTP 403），请重新配对后再试。"
+	case strings.Contains(msg, "playback mode"):
+		return "同步失败：无法切换相机到回放模式，请确认相机在线且未处于拍摄中。"
+	case strings.Contains(msg, "media database"):
+		return "同步失败：相机媒体库尚未就绪，请稍后重试。"
+	case strings.Contains(msg, "combined RAW/JPEG"):
+		return "同步失败：检测到组合 RAW+JPEG 资源，当前版本尚在适配中。"
+	default:
+		return "同步失败；请检查相机状态、网络与目标目录。"
+	}
+}
+
+func runCameraTask(ctx context.Context, config Config, camera cameraSession, statePath string, update func(syncengine.Progress)) (syncengine.Progress, error) {
+	ip, err := resolveCameraIP(ctx, camera.device.Host())
 	if err != nil {
 		return syncengine.Progress{}, err
 	}
-	if _, err := cameraClient.GetState(ctx, camera.token); err != nil {
+	cameraClient, err := lumixsync.NewClient(camera.device.ControlOrigin(), nil)
+	if err != nil {
 		return syncengine.Progress{}, err
 	}
-	gallery, err := lumixsync.NewGalleryClient("http://"+net.JoinHostPort(ip.String(), "60606"), nil)
+	stateXML, err := cameraClient.GetState(ctx, camera.token)
+	if err != nil {
+		return syncengine.Progress{}, err
+	}
+	// If the camera is not already in playback mode, switch to playback and wait for media DB readiness.
+	if !strings.Contains(strings.ToLower(stateXML), "<cammode>play</cammode>") {
+		if err := cameraClient.EnsurePlaybackReady(ctx, camera.token); err != nil {
+			return syncengine.Progress{}, err
+		}
+	}
+	gallery, err := lumixsync.NewGalleryClientWithPath(camera.device.DLNAOrigin(), camera.device.ContentDirectory, nil)
 	if err != nil {
 		return syncengine.Progress{}, err
 	}
@@ -94,8 +164,29 @@ func runCameraTask(ctx context.Context, config Config, camera cameraSession, sta
 	if err != nil {
 		return syncengine.Progress{}, err
 	}
-	source := &syncsource.Source{Gallery: gallery, Media: media, ObjectID: "0", IncludeRAW: config.SyncType == "photos-and-raw"}
-	engine, err := syncengine.New(source, store, syncengine.Config{CameraID: camera.device.UDN, TargetDir: config.TargetDirectory, Concurrency: config.Concurrency, OnProgress: update})
+	source := &syncsource.Source{
+		Gallery:        gallery,
+		Media:          media,
+		ObjectID:       "0",
+		IncludeRAW:     config.SyncType == "photos-and-raw",
+		SelectedIDs:    camera.selectedIDs,
+		PreloadedItems: camera.preloadedItems,
+	}
+	engineMode := syncengine.ModeIncremental
+	switch camera.syncMode {
+	case "full":
+		engineMode = syncengine.ModeFull
+	case "selected":
+		engineMode = syncengine.ModeSelected
+	}
+	engine, err := syncengine.New(source, store, syncengine.Config{
+		CameraID:    camera.device.UDN,
+		TargetDir:   config.TargetDirectory,
+		PageSize:    24,
+		Concurrency: config.Concurrency,
+		Mode:        engineMode,
+		OnProgress:  update,
+	})
 	if err != nil {
 		return syncengine.Progress{}, err
 	}

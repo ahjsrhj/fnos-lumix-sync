@@ -7,7 +7,7 @@ export default {
   name: 'ConnectionView',
   components: { UiIcon },
   props: { pairing: Object, config: Object },
-  emits: ['edit', 'pair'],
+  emits: ['edit', 'pair', 'cancel'],
   setup(props) {
     const active = computed(() => ['discovering', 'pairing', 'awaiting_confirmation'].includes(props.pairing.state))
     const steps = computed(() => {
@@ -66,7 +66,7 @@ export default {
       <dl class="facts tight">
         <div><dt>识别型号</dt><dd>{{ pairing.camera || '未识别' }}</dd></div>
         <div><dt>配对</dt><dd>{{ pairing.paired ? '已配对' : '未配对' }}</dd></div>
-        <div><dt>持续连接</dt><dd>{{ pairing.connected ? '在线' : '未监测' }}</dd></div>
+        <div><dt>持续连接</dt><dd>{{ pairing.connected ? '在线（心跳监测）' : (pairing.paired ? '已断开' : '未连接') }}</dd></div>
         <div><dt>手动地址</dt><dd>{{ config.cameraAddress || '自动发现' }}</dd></div>
       </dl>
       <div class="check-block">
@@ -74,12 +74,13 @@ export default {
         <ul class="check-chips">
           <li><UiIcon name="wifi"/><span>相机已开机，与 NAS 同一局域网</span></li>
           <li><UiIcon name="camera"/><span>相机菜单打开「应用连接」并等待</span></li>
-          <li><UiIcon name="shield"/><span>局域网未开启组播隔离</span></li>
+          <li><UiIcon name="shield"/><span>局域网未开启组播隔离（或填写手动地址）</span></li>
         </ul>
       </div>
-      <p class="tip compact"><UiIcon name="alert"/><span>配对仅表示一次成功结果；进程重启后需重新配对，自动重连尚未接入。</span></p>
+      <p class="tip compact"><UiIcon name="alert"/><span>{{ pairing.message || '配对会话保存在内存中，进程重启后需重新配对。' }}</span></p>
       <div class="panel-actions">
-        <button class="primary" @click="$emit('pair')"><UiIcon name="connect"/>启动配对</button>
+        <button v-if="active" class="primary danger" @click="$emit('cancel')"><UiIcon name="stop"/>取消配对</button>
+        <button v-else class="primary" @click="$emit('pair')"><UiIcon name="connect"/>{{ pairing.paired ? '重新配对' : '启动配对' }}</button>
         <button class="ghost" @click="$emit('edit')"><UiIcon name="settings"/>连接设置</button>
       </div>
     </aside>

@@ -66,11 +66,13 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer runtime.Close()
 	service := &http.Server{Handler: server.HandlerWithRuntime(version, runtime), ReadHeaderTimeout: 5 * time.Second}
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
 		<-signals
+		runtime.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = service.Shutdown(ctx)

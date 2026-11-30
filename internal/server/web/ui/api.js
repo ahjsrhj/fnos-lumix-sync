@@ -2,7 +2,7 @@
 const { reactive } = window.Vue
 
 const base = location.pathname
-  .replace(/\/(connection|activity|settings)\/?$/, '')
+  .replace(/\/(gallery|connection|activity|settings)\/?$/, '')
   .replace(/\/$/, '')
 
 export function useLumixApi() {
@@ -86,13 +86,38 @@ export function useLumixApi() {
     await refresh()
   }
 
-  async function startTask() {
+  async function startTask(options) {
     try {
-      apply(task, await api('/api/task?action=start', { method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest' } }))
+      const fetchOptions = {
+        method: 'POST',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      }
+      if (options && (options.mode || (options.itemIds && options.itemIds.length))) {
+        fetchOptions.headers['Content-Type'] = 'application/json'
+        fetchOptions.body = JSON.stringify(options)
+      }
+      apply(task, await api('/api/task?action=start', fetchOptions))
+      error.message = ''
     } catch (err) {
       error.message = '无法启动同步：请确认相机已配对、目标目录已设置。'
     }
     await refresh()
+  }
+
+  async function loadGallery({ objectId = '0', start = 0, limit = 24, order = 'desc', refresh: force = false } = {}) {
+    const params = new URLSearchParams({
+      objectId: String(objectId || '0'),
+      start: String(start || 0),
+      limit: String(limit || 24),
+      order: order === 'asc' ? 'asc' : 'desc',
+    })
+    if (force) params.set('refresh', '1')
+    return api(`/api/gallery?${params.toString()}`)
+  }
+
+  function thumbUrl(id, size = 'thumb') {
+    const params = new URLSearchParams({ id: String(id), size })
+    return `${base}/api/gallery/thumb?${params.toString()}`
   }
 
   async function cancelTask() {
@@ -105,5 +130,5 @@ export function useLumixApi() {
     await refresh()
   }
 
-  return { config, pairing, task, health, error, refresh, loadConfig, saveConfig, pairingAction, startTask, cancelTask }
+  return { config, pairing, task, health, error, refresh, loadConfig, saveConfig, pairingAction, startTask, cancelTask, loadGallery, thumbUrl }
 }

@@ -29,6 +29,21 @@ type Source interface {
 	OpenMedia(context.Context, MediaItem) (io.ReadCloser, error)
 }
 
+// IncrementalSource is an optional interface implemented by sources that can
+// scan the camera from newest to oldest and stop as soon as the latest local
+// photo is located.
+type IncrementalSource interface {
+	ListMediaAfter(ctx context.Context, pageSize int, isLocal func(MediaItem) bool) ([]MediaItem, error)
+}
+
+type SyncMode string
+
+const (
+	ModeFull        SyncMode = "full"
+	ModeIncremental SyncMode = "incremental"
+	ModeSelected    SyncMode = "selected"
+)
+
 type Config struct {
 	CameraID     string
 	TargetDir    string
@@ -36,6 +51,7 @@ type Config struct {
 	Concurrency  int
 	MaxAttempts  int
 	RetryBackoff time.Duration
+	Mode         SyncMode
 	OnProgress   func(Progress)
 }
 
@@ -74,6 +90,13 @@ func New(source Source, store *Store, config Config) (*Engine, error) {
 	if config.RetryBackoff <= 0 {
 		config.RetryBackoff = 250 * time.Millisecond
 	}
+	switch config.Mode {
+	case "":
+		config.Mode = ModeFull
+	case ModeFull, ModeIncremental, ModeSelected:
+	default:
+		return nil, fmt.Errorf("unsupported sync mode %q", config.Mode)
+	}
 	return &Engine{source: source, store: store, config: config, reserved: make(map[string]struct{})}, nil
 }
 
@@ -85,17 +108,34 @@ func (e *Engine) Sync(ctx context.Context) (Progress, error) {
 	if err := validateTargetDir(e.config.TargetDir); err != nil {
 		return Progress{}, err
 	}
-	items, err := e.source.ListMedia(ctx, e.config.PageSize)
+	local, err := buildLocalSnapshot(e.config.TargetDir, e.config.CameraID, e.store)
 	if err != nil {
-		return Progress{}, fmt.Errorf("discover gallery: %w", err)
+		return Progress{}, fmt.Errorf("inspect local directory: %w", err)
 	}
-	unique := make(map[string]MediaItem, len(items))
-	for _, item := range items {
-		unique[DeduplicationKey(e.config.CameraID, item)] = item
-	}
-	items = items[:0]
-	for _, item := range unique {
-		items = append(items, item)
+	var items []MediaItem
+	if e.config.Mode == ModeIncremental && !local.empty() {
+		if incSource, ok := e.source.(IncrementalSource); ok {
+			items, err = incSource.ListMediaAfter(ctx, e.config.PageSize, func(item MediaItem) bool {
+				return local.matchesAnchor(e.config.CameraID, item)
+			})
+			if err != nil {
+				return Progress{}, fmt.Errorf("discover incremental gallery: %w", err)
+			}
+			items = deduplicateOrdered(e.config.CameraID, items)
+		} else {
+			items, err = e.source.ListMedia(ctx, e.config.PageSize)
+			if err != nil {
+				return Progress{}, fmt.Errorf("discover gallery: %w", err)
+			}
+			items = deduplicateOrdered(e.config.CameraID, items)
+			items = sliceAfterLatestLocal(e.config.CameraID, items, local)
+		}
+	} else {
+		items, err = e.source.ListMedia(ctx, e.config.PageSize)
+		if err != nil {
+			return Progress{}, fmt.Errorf("discover gallery: %w", err)
+		}
+		items = deduplicateOrdered(e.config.CameraID, items)
 	}
 	progress := Progress{Discovered: len(items)}
 	if e.config.OnProgress != nil {
@@ -110,7 +150,7 @@ func (e *Engine) Sync(ctx context.Context) (Progress, error) {
 		go func() {
 			defer workers.Done()
 			for item := range jobs {
-				result := e.syncItem(ctx, item)
+				result := e.syncItem(ctx, item, local)
 				mu.Lock()
 				switch result {
 				case syncCompleted:
@@ -149,6 +189,143 @@ func (e *Engine) Sync(ctx context.Context) (Progress, error) {
 	return progress, nil
 }
 
+func deduplicateOrdered(cameraID string, items []MediaItem) []MediaItem {
+	seen := make(map[string]struct{}, len(items))
+	result := make([]MediaItem, 0, len(items))
+	for _, item := range items {
+		key := DeduplicationKey(cameraID, item)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		result = append(result, item)
+	}
+	return result
+}
+
+func sliceAfterLatestLocal(cameraID string, items []MediaItem, local *localSnapshot) []MediaItem {
+	for i := len(items) - 1; i >= 0; i-- {
+		if local.matchesAnchor(cameraID, items[i]) {
+			return items[i+1:]
+		}
+	}
+	return items
+}
+
+type localSnapshot struct {
+	targetDir    string
+	byKey        map[string]string
+	byNameSize   map[string]string
+	diskFiles    map[string]int64
+	mu           sync.Mutex
+	claimedPaths map[string]string
+}
+
+func nameSizeKey(name string, size int64) string {
+	return name + "\x00" + strconv.FormatInt(size, 10)
+}
+
+func buildLocalSnapshot(targetDir, cameraID string, store *Store) (*localSnapshot, error) {
+	snapshot := &localSnapshot{
+		targetDir:    targetDir,
+		byKey:        make(map[string]string),
+		byNameSize:   make(map[string]string),
+		diskFiles:    make(map[string]int64),
+		claimedPaths: make(map[string]string),
+	}
+	entries, err := os.ReadDir(targetDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		fullPath := filepath.Join(targetDir, name)
+		info, statErr := os.Lstat(fullPath)
+		if statErr != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+			continue
+		}
+		snapshot.diskFiles[name] = info.Size()
+	}
+	for _, record := range store.List() {
+		if record.CameraID != cameraID || record.Status != StatusCompleted {
+			continue
+		}
+		if record.TargetPath == "" || !isWithin(targetDir, record.TargetPath) {
+			continue
+		}
+		if !fileMatches(record.TargetPath, record.Size) {
+			continue
+		}
+		absPath, _ := filepath.Abs(record.TargetPath)
+		snapshot.byKey[record.Key] = record.TargetPath
+		if record.OriginalFileName != "" && record.Size > 0 {
+			snapshot.byNameSize[nameSizeKey(record.OriginalFileName, record.Size)] = record.TargetPath
+		}
+		if absPath != "" {
+			snapshot.claimedPaths[absPath] = record.Key
+		}
+	}
+	return snapshot, nil
+}
+
+func (s *localSnapshot) empty() bool {
+	return len(s.diskFiles) == 0 && len(s.byKey) == 0
+}
+
+func (s *localSnapshot) matchesAnchor(cameraID string, item MediaItem) bool {
+	key := DeduplicationKey(cameraID, item)
+	if _, ok := s.byKey[key]; ok {
+		return true
+	}
+	if item.OriginalFileName != "" && item.Size > 0 {
+		if _, ok := s.byNameSize[nameSizeKey(item.OriginalFileName, item.Size)]; ok {
+			return true
+		}
+		if name, err := safeFileName(item.OriginalFileName); err == nil {
+			if size, ok := s.diskFiles[name]; ok && size == item.Size {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// claimDiskFile checks if an untracked regular file with the exact original
+// name and size already existed in TargetDir before this sync started, and
+// claims it for key so another item with the same name and size cannot also
+// skip against the same file.
+func (s *localSnapshot) claimDiskFile(key string, item MediaItem) (string, bool) {
+	if item.Size <= 0 {
+		return "", false
+	}
+	name, err := safeFileName(item.OriginalFileName)
+	if err != nil {
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	size, ok := s.diskFiles[name]
+	if !ok || size != item.Size {
+		return "", false
+	}
+	candidate := filepath.Join(s.targetDir, name)
+	if !isWithin(s.targetDir, candidate) {
+		return "", false
+	}
+	absPath, _ := filepath.Abs(candidate)
+	if owner, claimed := s.claimedPaths[absPath]; claimed && owner != key {
+		return "", false
+	}
+	if !fileMatches(candidate, item.Size) {
+		return "", false
+	}
+	s.claimedPaths[absPath] = key
+	return candidate, true
+}
+
 type syncResult int
 
 const (
@@ -157,11 +334,29 @@ const (
 	syncFailed
 )
 
-func (e *Engine) syncItem(ctx context.Context, item MediaItem) syncResult {
+func (e *Engine) syncItem(ctx context.Context, item MediaItem, local *localSnapshot) syncResult {
 	key := DeduplicationKey(e.config.CameraID, item)
 	now := time.Now().UTC()
 	record, exists := e.store.Get(key)
 	if exists && record.Status == StatusCompleted && isWithin(e.config.TargetDir, record.TargetPath) && fileMatches(record.TargetPath, item.Size) {
+		return syncSkipped
+	}
+	if existingPath, ok := local.claimDiskFile(key, item); ok {
+		if !exists {
+			record = ItemRecord{Key: key, CameraID: e.config.CameraID, DiscoveredAt: now}
+		}
+		record.Slot = item.SlotInfo
+		record.ImageID = item.ImageID
+		record.OriginalFileName = item.OriginalFileName
+		record.DateWithMS = item.DateWithMS
+		record.Size = item.Size
+		record.RawSize = item.RawSize
+		record.TargetPath = existingPath
+		record.Status = StatusCompleted
+		record.LastError = ""
+		record.CompletedAt = &now
+		record.UpdatedAt = now
+		_ = e.store.Put(record)
 		return syncSkipped
 	}
 	if !exists {

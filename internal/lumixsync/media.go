@@ -25,6 +25,7 @@ func NewMediaClient(cameraIP, session string, client *http.Client) (*MediaClient
 	if client == nil {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
 		transport.Proxy = nil
+		transport.DisableKeepAlives = true
 		transport.ResponseHeaderTimeout = 15 * time.Second
 		client = &http.Client{Transport: transport}
 	}

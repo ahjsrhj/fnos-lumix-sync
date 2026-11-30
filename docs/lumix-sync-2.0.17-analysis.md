@@ -2,37 +2,70 @@
 
 ## 样本和范围
 
-- 样本：`references/lumix-sync-2-0-17.apk`（本地参考文件，不提交）。
+- 样本：`references/lumix-sync/lumix-sync-2-0-17.apk`（本地参考文件，不提交）。
 - 包名 `com.panasonic.jp.lumixsync`，版本 `2.0.17`，versionCode `20017009`；SHA-256：`6986e22f92c9d7a468ee56e948a6e1960128989a8bd90013231b9a27ab10e377`。
-- 使用 apktool 2.5.0 反汇编，临时结果位于 `/tmp/lumix-sync-2-0-17-analysis`。下列文件路径相对于该目录；行号是此工具版本生成的 smali 行号。
+- 使用 `apktool 2.7.0` 反汇编 smali、`jadx 1.5.1` 反编译 Java 源码，并分析 `lib/arm64-v8a/libdlnaCore.so` 符号与字符串。以下类名与行号基于 `jadx 1.5.1` 输出。
 - 这只是静态证据，不代表任意机型、固件或连接模式均支持；不能把涉及蓝牙自动发送的控制流程当作纯局域网必经流程。
 
-## 配对与会话
+## 发现与设备描述（SSDP + DDD）
 
-- `smali/B5/a.smali:3820` 请求 `req_acc_g` 并处理逗号分隔的响应；`smali_classes2/com/panasonic/jp/service/c.smali:1777` 根据设备能力选择 `req_acc_e` 或旧版 `req_acc`。参考 Python 实现的是新版路径。
-- `smali_classes2/N5/l.smali:124` 有 `Dlna_UUID_Seed`，`smali_classes2/com/panasonic/jp/service/a$c.smali:137` 从配置读取设备名并先做 UTF-8 URL 编码。当前应用使用固定 ASCII 名称，避免对非 ASCII 名称的变换作未经验证的假设。
-- `smali_classes2/com/panasonic/jp/service/a$b.smali:165` 对 `ok_under_research`、`ok_under_research_no_msg` 循环，每秒重试；有消息时回调 UI。取消分支调用 `req_acc_can`，这是会改变相机状态的请求，当前项目**没有发送**。
-- `smali/B5/a.smali:3974` 按相机名称修正逗号分隔结果；`smali/q5/d.smali:241` 和 `smali/q5/c.smali` 表明该名称来自设备描述的 `friendlyName`。`smali_classes2/com/panasonic/jp/service/a.smali:715` 在规范化后的结果至少有五个字段时取索引 4 作为会话。项目已按此处理，并保留参考脚本两字段响应兼容分支；实际设备格式仍需验证。
-- `smali/r5/b.smali:202` 在会话非空时附加 `X-SESSION_ID`；`smali/r5/e.smali:131` 的 HTTP GET 使用 `User-Agent: LUMIX Sync`。不应假设该头用于所有独立网络实现。
+- `com.panasonic.jp.core.dlna.DlnaWrapper.g()` 通过 `libdlnaCore.so` 的 `deviceSearch` 发送 SSDP `M-SEARCH`，搜索目标为 `ST: urn:schemas-upnp-org:device:MediaServer:1`、`MX: 2`；`com.panasonic.jp.service.a$a.d()` 以 1 秒为间隔循环重试搜索直到发现设备或超时。
+- `libdlnaCore.so` 解析 SSDP 响应的 `LOCATION` 并拉取 DDD XML；已知 IP 直连时（如 `B5/a.java:832` 的 `T()`），直接请求 `http://<相机 IP>:60606/Lumix/Server0/ddd`。
+- `q5/C2651d.java:86-128` 解析 `<root><device>` 下的 `deviceType`、`friendlyName`、`manufacturer`、`modelName`、`modelNumber`、`serialNumber`、`UDN`、`X_AdditionalFunction`、`X_FirmVersion`、`X_CamCategory`、`X_CamCapability` 及 `serviceList`（含 `ContentDirectory` 与 `ConnectionManager` 的 `controlURL`/`eventSubURL`）。
+- `u5/c.java:134-152` 校验 `manufacturer` 忽略大小写等于 `Panasonic`，`X_AdditionalFunction` 为 `CPRemoteView` 或 `MovieRemote`，并按 `UDN` 去重（`service/c.java:709`）。
+- `q5/C2650c.java:92-98`（`i()`）检查 **`X_CamCapability.endsWith("1")`**，以此决定采用新版加密配对（`req_acc_g` + `req_acc_e`）还是旧版明文配对（`req_acc`）。
+
+## 配对、轮询与会话
+
+- 客户端身份：`N5/l.y()` 构造 `4D454930-0100-1000-8001-<Dlna_UUID_Seed>`（12 位十六进制种子持久化保存）。
+- 密钥与参数编码（`com.panasonic.jp.service.c.u()`、`B5/a.java:844`、`N5/o.java:50-75`）：
+  - 调用配对前清空旧 `X-SESSION_ID`。
+  - **加密路径（`X_CamCapability` 以 `1` 结尾）**：调用 `GET /cam.cgi?mode=accctrl&type=req_acc_g` 获取十六进制 32 位密钥；`N5/o.b()` 若密钥为 `0` 则回退默认密钥 `-1875740628`（`0x9032782C`）。随后用该密钥对客户端 UUID 和**原始设备名**（非 URL 编码）分别按 4 字节 `0xFF` 补齐、大端 32 位异或、字节序反转、输出小写十六进制。
+  - **旧版路径（`req_acc`）**：不调用 `req_acc_g`，直接发送明文客户端 UUID 与 `N5/l.d0()`（UTF-8 + RFC 3986 百分号编码，空格为 `%20`）编码后的设备名。
+- `B5/a.java:940-981`（`m()`）：所有 `mode=accctrl` 请求（含 `req_acc_g`、`req_acc_e`、`req_acc`、`req_acc_can`）若收到 `Content-Type: text/xml` 且 `<result>` 为 `err_busy` 或 `err_reject`，最多重试 5 次（间隔 1 秒）；收到 `text/plain` 逗号分隔文本则直接返回。
+- 轮询与取消（`com.panasonic.jp.service.a$b.d()`，`a.java:248-300`）：
+  - **`req_acc_g` 仅在轮询前调用一次**，加密得到的 `value`/`value2` 在整个轮询期间复用（`ok_under_research` 与 `ok_under_research_no_msg` 均每秒复用同一组参数重试，不重新调用 `req_acc_g`）。
+  - 用户取消时调用 `service/c.c(str2)` 发送 `GET /cam.cgi?mode=accctrl&type=req_acc_can&value=<encoded_or_plain_uuid>`，关闭相机端确认弹窗。
+- 响应规范化与状态码（`B5/a.java:873-899`、`service/a.java:528-584`、`service/c.java:262-272,576-590`）：
+  - 所有状态码均忽略大小写比较。
+  - `a0()` 按 DDD 中的 `friendlyName` 合并含逗号的相机名称字段。
+  - 响应字段格式：`[status, cameraName_or_msg, mode, flag, sessionId]`：
+    - `ok`：若至少 5 字段则取 `fields[4]`（去 `\r\n`）作为 `X-SESSION_ID`；若仅 4 字段（旧机型无会话令牌）则不设置 `X-SESSION_ID`；`fields[2]` 表示相机模式（如 `normal`、`upload`、`upload_bt`、`transfer`）。
+    - `ok_under_research`：相机端展示确认提示，每秒重试。
+    - `ok_under_research_no_msg`：相机端处理中/无消息，每秒复用同一密钥重试。
+    - `err_user_refused`：相机端用户拒绝。
+    - `err_others_requesting`：相机正被其他设备请求连接。
+    - `err_param` / `err_reject` / `err_non_support`：不支持或拒绝。
+- `r5/b.java:202` 在会话非空时附加 `X-SESSION_ID`；`r5/e.java:40` 的 HTTP GET 设置 `User-Agent: LUMIX Sync`。
+
+## 配对后握手与保活
+
+- 鉴权通过后，`service/a$c.d()`（`a.java:332-372`）与 `service/c.w()`（`c.java:742-823`）依次执行：
+  1. 若为静态相机（`i()`），发送 `mode=setsetting&type=device_name&value=<RFC3986_encoded_name>`。
+  2. 订阅 UPnP `ConnectionManager` 事件；按偏好发送 `mode=setsetting&type=raw_img_send&value=enable|disable`。
+  3. 请求 `mode=getinfo&type=capability`、`allmenu`、`curmenu`、`lens`（按需），以及 `mode=getstate`（校验 `ok` 与过热 `temperature=high`）。
+  4. 启动 `CameraWatchLoop`（`service/c.v()`，`c.java:275-400`），定时轮询 `mode=getstate` 维持相机会话在线并监测断线；掉线后进入 `service/c.y()` 每 5 秒重搜并按相同客户端 UUID 重连。
+- 本项目遵循只读与低侵入原则：配对完成后验证 `mode=getstate` 并以低频只读 `mode=getstate` 心跳维持会话与监测离线，不自动发送会修改相机状态的 `raw_img_send` 或 `playmode`。
+
+## 其他配对入口（供对照，本项目不使用）
+
+- **蓝牙（BLE）配对与唤醒**（`I5/g.java`、`BluetoothSettingActivity.java`）：扫描并连接主服务 `054ac620-3214-11e6-ac0d-0002a5d5c51b` 等 GATT 服务完成蓝牙绑定、唤醒相机 Wi-Fi 与凭证交换，建立 Wi-Fi 后仍走 `service/a.s()` 的 HTTP `DDD → req_acc_g → req_acc_e → capability` 流程。
+- **二维码配对**（`QrCodeReaderMLActivity.java`）：解析 `SSID` / `PW` / `PASS`（及 `MDL`/`CRYPT: PLANE|BASE64|AES`）加入相机热点，随后仍走上述 SSDP + HTTP `cam.cgi` 配对流程。
 
 ## Browse 和资源
 
-- `smali/z5/a.smali:838` 的 `l` 构造 SOAP `BrowseDirectChildren`，请求 `http://<相机地址>:60606/Server0/CDS_control`，带 `pana:X_FromCP` 值 `LumixLink2.0`。循环的起始索引以 50 递增，`RequestedCount` 是总数减起始索引，并非始终固定 50。
-- `smali/B5/m.smali:76` 的 `BrowseCall` 使用 POST，`Content-Type: text/xml; charset="utf-8"`、`Accept-Charset: UTF-8`、不带引号的 SOAPAction `urn:schemas-upnp-org:service:ContentDirectory:1#Browse` 和 `User-Agent: Panasonic MIL DLNA CP UPnP/1.0`。这条调用未设置 `X-SESSION_ID`。项目中的离线 Browse 原型现按这条证据修正，尚未接入任务。
-- `smali/com/panasonic/jp/core/dlna/DlnaWrapper.smali:600` 还声明通过原生 DLNA 库的浏览路径，并传入 `BrowseDirectChildren`、`LumixLink2.0`。该库的具体行为不能仅凭 Java 包装层断言与上述 HTTP 分支完全一致。
-- `smali/A5/a.smali:75` 的相机浏览服务构造时把当前对象 ID 初始化为 `0`；`smali/A5/a.smali:1118` 的浏览入口先通过 `B5/a.n` 发送 `camcmd` 的 `playmode` 值。`smali/B5/n.smali:33` 将其编码为 `mode=camcmd&value=playmode`。这是会改变相机工作状态的命令，已实现独立方法但未由配对或同步自动调用，副作用与设备兼容性需实机确认。该浏览服务的 native DLNA 分支还支持分组过滤和排序，不能假定和自动发送分支的 SOAP 请求完全相同。
-- `smali/z5/a.smali:479` 读取 `item` 的 `id` 和 `res` 的 `protocolInfo`。`smali/z5/a.smali:545` 挑选包含 `CAM_ORG`、`CAM_RAW_JPG`、`CAM_RAW`、`CAM_AVC_MP4_ORG`、`CAM_HSP_JPG`、`CAM_HSP_RAW`、`CAM_HSP_RAW_JPG` 或 `CAM_AVC_MP4_4K_ORG` 的资源，提取资源文本 URL，并从 `protocolInfo` 查找 `OriginalFileName`。这些标记的排他性和全部机型语义尚未验证。
-- `smali_classes2/com/panasonic/jp/service/ImageAppTotalService$d.smali:415` 调用上述 Browse；其解析器日志名为 `BluetoothAutoSend`，因此这条分支的触发条件和普通手动浏览的关系仍需进一步追踪，不能据此启用任何 BLE 或自动发送操作。
+- `z5/a.java` 构造 SOAP `BrowseDirectChildren`，请求 `http://<相机地址>:60606/Server0/CDS_control`，带 `pana:X_FromCP` 值 `LumixLink2.0`。
+- `B5/m.java:57-122` 的 `BrowseCall` 使用 POST，`Content-Type: text/xml; charset="utf-8"`、`Accept-Charset: UTF-8`、不带引号的 SOAPAction `urn:schemas-upnp-org:service:ContentDirectory:1#Browse` 和 `User-Agent: Panasonic MIL DLNA CP UPnP/1.0`，未设置 `X-SESSION_ID`。
+- `A5/a.java` 浏览入口默认对象 ID 为 `0`，并发送 `mode=camcmd&value=playmode`；本项目仅保留独立方法，不由配对或同步自动触发。
+- `z5/a.java` 挑选包含 `CAM_ORG`、`CAM_RAW_JPG`、`CAM_RAW`、`CAM_AVC_MP4_ORG`、`CAM_HSP_JPG`、`CAM_HSP_RAW`、`CAM_HSP_RAW_JPG` 或 `CAM_AVC_MP4_4K_ORG` 的资源，并从 `protocolInfo` 提取 `OriginalFileName`。
 
 ## 下载调用链
 
-- `smali_classes2/com/panasonic/jp/service/ImageAppTotalService.smali:545` 从解析器取资源 URL、对象 ID 和原始文件名，交给 `L5/a`；经 `L5/b` 和 `smali/C5/a.smali:364` 创建 `r5/d`。
-- `smali/r5/d.smali:213` 对某些尺寸转换选项设置 `X-CONVERT`；默认完整下载不因这些分支自动设置该头。`smali/r5/e.smali:59` 基于资源 URL 创建 HTTP GET 并设置 `User-Agent: LUMIX Sync`，通用请求层按需加入 `X-SESSION_ID`，`smali/r5/d.smali:390` 从输入流复制到文件。
-- 以上没有证明下载 URL 的固定端口、目标网络拓扑或所有重定向行为。项目接入下载前必须校验资源 URL 不离开已发现的相机，并拒绝不安全重定向，继续使用临时文件和不覆盖策略。
+- `ImageAppTotalService.java` 提取资源 URL、对象 ID 与原始文件名，经 `L5/a` → `L5/b` → `C5/a` → `r5/d` 下载；`r5/e.java` 设置 `User-Agent: LUMIX Sync`，`r5/b.java` 在会话非空时附加 `X-SESSION_ID`。
+- 本项目下载客户端继续校验资源 URL 不离开已发现的相机、拒绝跳转，并使用临时文件与不覆盖策略。
 
-## 尚未确认
+## 尚未确认（需真机实测）
 
-- 普通浏览分支可见根对象 `0` 和 `playmode` 命令，但纯 Wi-Fi S9 是否需要该命令、其副作用、分组过滤、分页边界及空页行为仍待实机确认。
-- 相机 SSDP 广播是否匹配现有发现原型、不同网络模式下的相机可达性、关闭后是否自动重连。
-- session 字段的全部分支、失效恢复、JPEG/RAW 对应、下载大小与校验、真实 S9 的响应。
-- Sync APK 的 native `libdlnaCore.so` 内仍有未追踪路径；没有相机抓包或实机测试，以上结论不能替代验收。
+- 真实 S9 / 其他 LUMIX 机型在纯路由器局域网与相机 AP 模式下的 SSDP 广播行为、`X_CamCapability` 实际取值与 `req_acc_can` 响应。
+- 纯 Wi-Fi 同步是否需要手动或自动调用 `playmode`、`raw_img_send`，以及真实图库的容器层级、组合 RAW/JPEG 与下载边界。
+- 进程重启后会话恢复策略与 fnOS 目标设备上的安装、统一网关鉴权验收。

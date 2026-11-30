@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,11 +18,13 @@ import (
 func TestClientIDPersistsPrivately(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	first, _ := NewRuntime("test", path)
+	defer first.Close()
 	id, err := first.clientID()
 	if err != nil {
 		t.Fatal(err)
 	}
 	second, _ := NewRuntime("test", path)
+	defer second.Close()
 	stored, err := second.clientID()
 	if err != nil || stored != id {
 		t.Fatalf("identity was not retained: %v", err)
@@ -32,24 +35,119 @@ func TestClientIDPersistsPrivately(t *testing.T) {
 	}
 }
 
-func TestPairingWorkflow(t *testing.T) {
+func TestPairingWorkflowReusesKeyAndMonitorsConnection(t *testing.T) {
+	var keyCalls atomic.Int32
+	var pollCalls atomic.Int32
+	var online atomic.Bool
+	online.Store(true)
+
 	camera := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		switch request.URL.Query().Get("type") {
 		case "req_acc_g":
+			keyCalls.Add(1)
 			fmt.Fprint(response, "ok,12345678")
 		case "req_acc_e":
-			fmt.Fprint(response, "ok,private-session")
+			n := pollCalls.Add(1)
+			switch n {
+			case 1:
+				fmt.Fprint(response, "ok_under_research_no_msg,")
+			case 2:
+				fmt.Fprint(response, "ok_under_research,Confirm,")
+			default:
+				fmt.Fprint(response, "ok,DC-S9,normal,0,private-session")
+			}
 		default:
 			if request.Header.Get("X-SESSION_ID") != "private-session" {
 				t.Error("session missing")
+			}
+			if !online.Load() {
+				http.Error(response, "offline", http.StatusServiceUnavailable)
+				return
 			}
 			fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
 		}
 	}))
 	defer camera.Close()
+
 	runtime, _ := NewRuntime("test", filepath.Join(t.TempDir(), "config.json"))
+	defer runtime.Close()
+	runtime.pollInterval = 10 * time.Millisecond
+	runtime.monitorInterval = 15 * time.Millisecond
 	runtime.discover = func(context.Context) ([]lumixsync.Device, error) {
-		return []lumixsync.Device{{Address: strings.TrimPrefix(camera.URL, "http://"), Model: "DC-S9"}}, nil
+		return []lumixsync.Device{{Address: strings.TrimPrefix(camera.URL, "http://"), UDN: "s9-udn", Name: "DC-S9", Model: "DC-S9", Capability: "1"}}, nil
+	}
+	if err := runtime.StartPairing(); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	paired := false
+	for time.Now().Before(deadline) {
+		status := runtime.PairingStatus()
+		if status.State == "paired" {
+			if !status.Paired || !status.Connected || status.Mode != "normal" || strings.Contains(status.Message, "private-session") {
+				t.Fatalf("invalid status: %+v", status)
+			}
+			paired = true
+			break
+		}
+		if status.State == "error" {
+			t.Fatalf("pairing failed: %+v", status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !paired {
+		t.Fatal("pairing did not finish")
+	}
+	// Must call req_acc_g only ONCE across ok_under_research_no_msg + ok_under_research + ok.
+	if got := keyCalls.Load(); got != 1 {
+		t.Fatalf("expected req_acc_g to be called once, got %d", got)
+	}
+
+	// Simulate camera going offline and verify keep-alive monitor marks Connected=false.
+	online.Store(false)
+	disconnectDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(disconnectDeadline) {
+		status := runtime.PairingStatus()
+		if status.Paired && !status.Connected {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("connection monitor did not detect camera disconnect: %+v", runtime.PairingStatus())
+}
+
+func TestPairingManualAddressBypassesSSDP(t *testing.T) {
+	camera := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/Lumix/Server0/ddd":
+			fmt.Fprint(response, `<root><device><manufacturer>Panasonic</manufacturer><modelName>DC-S9</modelName><friendlyName>S9-Direct</friendlyName><UDN>uuid:direct-s9</UDN><X_CamCapability>1</X_CamCapability></device></root>`)
+		case "/cam.cgi":
+			switch request.URL.Query().Get("type") {
+			case "req_acc_g":
+				fmt.Fprint(response, "ok,12345678")
+			case "req_acc_e":
+				fmt.Fprint(response, "ok,S9-Direct,normal,0,direct-session")
+			default:
+				fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+			}
+		default:
+			http.NotFound(response, request)
+		}
+	}))
+	defer camera.Close()
+
+	runtime, _ := NewRuntime("test", filepath.Join(t.TempDir(), "config.json"))
+	defer runtime.Close()
+	runtime.monitorInterval = time.Hour
+	runtime.discover = func(context.Context) ([]lumixsync.Device, error) {
+		t.Fatal("SSDP discover should not run when manual cameraAddress is configured")
+		return nil, nil
+	}
+	cfg := DefaultConfig()
+	cfg.CameraAddress = strings.TrimPrefix(camera.URL, "http://")
+	if err := runtime.UpdateConfig(cfg); err != nil {
+		t.Fatal(err)
 	}
 	if err := runtime.StartPairing(); err != nil {
 		t.Fatal(err)
@@ -58,21 +156,76 @@ func TestPairingWorkflow(t *testing.T) {
 	for time.Now().Before(deadline) {
 		status := runtime.PairingStatus()
 		if status.State == "paired" {
-			if !status.Paired || status.Connected || strings.Contains(status.Message, "private-session") {
-				t.Fatalf("invalid status: %+v", status)
+			if status.Camera != "DC-S9" || !status.Connected {
+				t.Fatalf("unexpected manual pairing status: %+v", status)
 			}
 			return
 		}
 		if status.State == "error" {
-			t.Fatalf("pairing failed: %+v", status)
+			t.Fatalf("manual pairing failed: %+v", status)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("pairing did not finish")
+	t.Fatal("manual pairing did not finish")
+}
+
+func TestCancelPairingSendsReqAccCan(t *testing.T) {
+	awaiting := make(chan struct{})
+	cancelled := make(chan string, 1)
+	camera := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		switch request.URL.Query().Get("type") {
+		case "req_acc_g":
+			fmt.Fprint(response, "ok,12345678")
+		case "req_acc_e":
+			select {
+			case <-awaiting:
+			default:
+				close(awaiting)
+			}
+			fmt.Fprint(response, "ok_under_research,Confirm,")
+		case "req_acc_can":
+			select {
+			case cancelled <- request.URL.Query().Get("value"):
+			default:
+			}
+			fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+		}
+	}))
+	defer camera.Close()
+
+	runtime, _ := NewRuntime("test", filepath.Join(t.TempDir(), "config.json"))
+	defer runtime.Close()
+	runtime.pollInterval = 200 * time.Millisecond
+	runtime.discover = func(context.Context) ([]lumixsync.Device, error) {
+		return []lumixsync.Device{{Address: strings.TrimPrefix(camera.URL, "http://"), UDN: "s9", Model: "DC-S9", Capability: "1"}}, nil
+	}
+	if err := runtime.StartPairing(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-awaiting:
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not enter awaiting_confirmation")
+	}
+	if !runtime.CancelPairing() {
+		t.Fatal("cancel failed")
+	}
+	select {
+	case value := <-cancelled:
+		if value == "" {
+			t.Fatal("req_acc_can had empty value")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected CancelPairing to send req_acc_can to camera")
+	}
+	if status := runtime.PairingStatus(); status.State != "idle" {
+		t.Fatalf("expected idle after cancel: %+v", status)
+	}
 }
 
 func TestCancelPairingPreventsStaleUpdates(t *testing.T) {
 	runtime, _ := NewRuntime("test", "")
+	defer runtime.Close()
 	started := make(chan struct{})
 	runtime.discover = func(ctx context.Context) ([]lumixsync.Device, error) {
 		close(started)

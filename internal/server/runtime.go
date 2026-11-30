@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,19 +41,24 @@ func (config Config) Validate() error {
 		return errors.New("concurrency must be between 1 and 8")
 	}
 	if config.CameraAddress != "" {
-		if strings.ContainsAny(config.CameraAddress, "/?#") {
-			return errors.New("cameraAddress must be a host, IP address, or URL without credentials or a path")
+		if strings.ContainsAny(config.CameraAddress, " \t\r\n") {
+			return errors.New("cameraAddress must not contain whitespace")
 		}
 		if strings.Contains(config.CameraAddress, "://") {
 			parsed, err := url.Parse(config.CameraAddress)
-			if err != nil || parsed.User != nil || parsed.Host == "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+			if err != nil || parsed.User != nil || parsed.Host == "" || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
 				return errors.New("cameraAddress must be a host, IP address, or URL without credentials or a path")
 			}
 			if parsed.Scheme != "http" && parsed.Scheme != "https" {
 				return errors.New("cameraAddress scheme must be http or https")
 			}
-		} else if net.ParseIP(config.CameraAddress) == nil && strings.TrimSpace(config.CameraAddress) == "" {
-			return errors.New("cameraAddress must not be empty when provided")
+		} else if strings.ContainsAny(config.CameraAddress, "/?#@") {
+			return errors.New("cameraAddress must be a host, IP address, or URL without credentials or a path")
+		} else if host, port, err := net.SplitHostPort(config.CameraAddress); err == nil {
+			p, convErr := strconv.Atoi(port)
+			if host == "" || convErr != nil || p < 1 || p > 65535 {
+				return errors.New("cameraAddress must be a valid host or host:port")
+			}
 		}
 	}
 	if config.TargetDirectory != "" && !filepath.IsAbs(config.TargetDirectory) {
@@ -74,22 +81,52 @@ type TaskStatus struct {
 }
 
 type Runtime struct {
-	mu         sync.RWMutex
-	version    string
-	configPath string
-	config     Config
-	task       TaskStatus
-	cancel     context.CancelFunc
-	pairing    PairingStatus
-	pairCancel context.CancelFunc
-	pairRun    uint64
-	discover   func(context.Context) ([]lumixsync.Device, error)
-	camera     *cameraSession
-	runTask    taskRunner
+	mu              sync.RWMutex
+	version         string
+	configPath      string
+	config          Config
+	task            TaskStatus
+	cancel          context.CancelFunc
+	pairing         PairingStatus
+	pairCancel      context.CancelFunc
+	activePairing   *lumixsync.Pairing
+	monitorCancel   context.CancelFunc
+	pairRun         uint64
+	discover        func(context.Context) ([]lumixsync.Device, error)
+	probeAddress    func(context.Context, string) (lumixsync.Device, error)
+	pollInterval    time.Duration
+	monitorInterval time.Duration
+	camera           *cameraSession
+	runTask          taskRunner
+	galleryMu        sync.Mutex
+	galleryRun       uint64
+	playbackReadyRun uint64
+	galleryThumbs    map[string]cachedMediaURLs
+	thumbCache       map[string]cachedThumb
+	thumbCacheBytes  int
+	thumbClient      *http.Client
+	thumbSem         chan struct{}
 }
 
 func NewRuntime(version, configPath string) (*Runtime, error) {
-	runtime := &Runtime{version: version, configPath: configPath, config: DefaultConfig(), task: TaskStatus{State: "idle"}, pairing: PairingStatus{State: "idle", Message: "请先让相机进入等待连接状态。"}, discover: lumixsync.Discover, runTask: runCameraTask}
+	thumbTransport := http.DefaultTransport.(*http.Transport).Clone()
+	thumbTransport.Proxy = nil
+	thumbTransport.DisableKeepAlives = true
+	thumbTransport.ResponseHeaderTimeout = 10 * time.Second
+	runtime := &Runtime{
+		version:         version,
+		configPath:      configPath,
+		config:          DefaultConfig(),
+		task:            TaskStatus{State: "idle"},
+		pairing:         PairingStatus{State: "idle", Message: "请先让相机进入等待连接状态。"},
+		discover:        lumixsync.Discover,
+		probeAddress:    func(ctx context.Context, addr string) (lumixsync.Device, error) { return lumixsync.ProbeAddress(ctx, addr, nil) },
+		pollInterval:    time.Second,
+		monitorInterval: 3 * time.Second,
+		runTask:         runCameraTask,
+		thumbClient:     &http.Client{Transport: thumbTransport, Timeout: 20 * time.Second},
+		thumbSem:        make(chan struct{}, 1),
+	}
 	if configPath == "" {
 		return runtime, nil
 	}
@@ -107,6 +144,31 @@ func NewRuntime(version, configPath string) (*Runtime, error) {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 	return runtime, nil
+}
+
+func (runtime *Runtime) Close() {
+	runtime.mu.Lock()
+	active := runtime.activePairing
+	runtime.activePairing = nil
+	if runtime.pairCancel != nil {
+		runtime.pairCancel()
+		runtime.pairCancel = nil
+	}
+	if runtime.monitorCancel != nil {
+		runtime.monitorCancel()
+		runtime.monitorCancel = nil
+	}
+	if runtime.cancel != nil {
+		runtime.cancel()
+		runtime.cancel = nil
+	}
+	runtime.pairRun++
+	runtime.mu.Unlock()
+	if active != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = active.Cancel(ctx)
+		cancel()
+	}
 }
 
 func (runtime *Runtime) Config() Config {

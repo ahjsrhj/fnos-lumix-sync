@@ -4,6 +4,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"net/http"
 	"strings"
@@ -67,13 +68,17 @@ func HandlerWithRuntime(version string, runtime *Runtime) http.Handler {
 			handleConfig(response, request, runtime)
 		case "/api/task":
 			handleTask(response, request, runtime)
+		case "/api/gallery":
+			handleGallery(response, request, runtime)
+		case "/api/gallery/thumb":
+			handleGalleryThumb(response, request, runtime)
 		case "/api/diagnostics":
 			if request.Method != http.MethodGet && request.Method != http.MethodHead {
 				methodNotAllowed(response, http.MethodGet, http.MethodHead)
 				return
 			}
 			writeJSON(response, http.StatusOK, runtime.Diagnostics())
-		case "", "/", "/connection", "/activity", "/settings":
+		case "", "/", "/gallery", "/connection", "/activity", "/settings":
 			if request.Method != http.MethodGet && request.Method != http.MethodHead {
 				methodNotAllowed(response, http.MethodGet, http.MethodHead)
 				return
@@ -153,7 +158,15 @@ func handleTask(response http.ResponseWriter, request *http.Request, runtime *Ru
 		case "cancel":
 			writeJSON(response, http.StatusOK, map[string]any{"cancelled": runtime.CancelTask()})
 		case "start":
-			if err := runtime.StartTask(); err != nil {
+			var options TaskOptions
+			if request.Body != nil {
+				decoder := json.NewDecoder(http.MaxBytesReader(response, request.Body, 256<<10))
+				if err := decoder.Decode(&options); err != nil && !errors.Is(err, io.EOF) {
+					http.Error(response, "invalid JSON", http.StatusBadRequest)
+					return
+				}
+			}
+			if err := runtime.StartTaskWithOptions(options); err != nil {
 				http.Error(response, err.Error(), http.StatusConflict)
 				return
 			}

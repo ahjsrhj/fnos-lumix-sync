@@ -37,7 +37,7 @@ export default {
       { label: '同步内容', value: props.config.syncType === 'photos-and-raw' ? 'JPEG + RAW' : 'JPEG' },
       { label: '并发', value: props.config.concurrency + ' 路' },
       { label: '网络', value: '局域网 · 明文 HTTP' },
-      { label: '持续监测', value: '尚未接入' },
+      { label: '持续监测', value: props.pairing.connected ? '在线（定时保活）' : (props.pairing.paired ? '已断开' : '未连接') },
     ])
     return { running, pct, dial, dialOffset, counts, recent, facts, taskLabels, pairingLabel, pairingTone, formatClock, formatDuration, formatTime }
   },
@@ -74,7 +74,7 @@ export default {
       <template v-else>
         <span class="kicker">相机照片备份</span>
         <h1>把每一张<br/>交还给 NAS。</h1>
-        <p>相机只读同步，不覆盖已有文件。<br/>请先在相机上进入照片浏览模式。</p>
+        <p>相机只读同步，不覆盖已有文件。<br/>同步或浏览照片时将自动切换相机至回放模式。</p>
       </template>
       <div class="hero-connect" :class="'tone-' + pairingTone(pairing)">
         <span class="pulse"><i/></span>
@@ -107,6 +107,7 @@ export default {
       <span class="hero-actions">
         <button class="on-dark" v-if="task.state !== 'running'" :disabled="!pairing.paired && false" @click="$emit('start-task')"><UiIcon name="play"/>开始同步</button>
         <button class="on-dark danger" v-else @click="$emit('cancel-task')"><UiIcon name="stop"/>取消</button>
+        <button class="on-dark ghost" @click="$emit('view', 'gallery')"><UiIcon name="image"/>浏览照片</button>
         <button class="on-dark ghost" @click="$emit('edit')"><UiIcon name="settings"/>设置</button>
       </span>
     </div>

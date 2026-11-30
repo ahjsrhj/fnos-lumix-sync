@@ -2,11 +2,13 @@ package lumixsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEncodeReferenceVectors(t *testing.T) {
@@ -17,6 +19,10 @@ func TestEncodeReferenceVectors(t *testing.T) {
 		if actual := encodeValue(test.value, 0x12345678); actual != test.expected {
 			t.Fatalf("encoding mismatch: %s", actual)
 		}
+	}
+	// Key == 0 must substitute defaultPairingKey (0x9032782C, -1875740628 in LUMIX Sync N5/o.b).
+	if encodeValue("lumix-autosave", 0) != encodeValue("lumix-autosave", defaultPairingKey) {
+		t.Fatal("key 0 did not use defaultPairingKey")
 	}
 }
 
@@ -41,7 +47,7 @@ func TestPairingAndSession(t *testing.T) {
 			case 2:
 				fmt.Fprint(response, "ok_under_research,Confirm,")
 			default:
-				fmt.Fprint(response, "ok,session-token")
+				fmt.Fprint(response, "ok,Camera,normal,0,session-token")
 			}
 		default:
 			if request.URL.Query().Get("mode") != "getstate" || request.Header.Get("X-SESSION_ID") != "session-token" {
@@ -65,11 +71,113 @@ func TestPairingAndSession(t *testing.T) {
 			t.Fatalf("state %q: %v", result.State, err)
 		}
 		if expected == "connected" {
+			if result.Mode != "normal" || result.CameraName != "Camera" {
+				t.Fatalf("unexpected result metadata: %+v", result)
+			}
 			state, err := client.GetState(context.Background(), result.Session)
 			if err != nil || !strings.Contains(state, "<result>ok</result>") {
 				t.Fatalf("state %q: %v", state, err)
 			}
 		}
+	}
+}
+
+func TestLegacyPairingAndFourFieldResponse(t *testing.T) {
+	const id = "4D454930-0100-1000-8001-ABCDEF012345"
+	var sawLegacyQuery string
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		switch request.URL.Query().Get("type") {
+		case "req_acc_g":
+			t.Error("legacy device should not call req_acc_g")
+		case "req_acc":
+			sawLegacyQuery = request.URL.RawQuery
+			fmt.Fprint(response, "ok,DMC-GH4,normal,0")
+		default:
+			if request.Header.Get("X-SESSION_ID") != "" {
+				t.Errorf("unexpected session header for legacy camera: %q", request.Header.Get("X-SESSION_ID"))
+			}
+			fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairing, err := client.BeginForDevice(context.Background(), id, "My NAS", Device{Name: "DMC-GH4", Capability: "0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := pairing.Poll(context.Background())
+	if err != nil || result.State != "connected" || result.Session != "" || result.Mode != "normal" {
+		t.Fatalf("unexpected legacy pairing result: %+v %v", result, err)
+	}
+	if !strings.Contains(sawLegacyQuery, "value2=My%20NAS") {
+		t.Fatalf("expected RFC 3986 %%20 encoding in legacy req_acc query: %q", sawLegacyQuery)
+	}
+	if _, err := client.GetState(context.Background(), result.Session); err != nil {
+		t.Fatalf("sessionless GetState failed: %v", err)
+	}
+}
+
+func TestPairingBusyRetryErrorsAndCancel(t *testing.T) {
+	const id = "4D454930-0100-1000-8001-ABCDEF012345"
+	keyAttempts := 0
+	pollAttempts := 0
+	cancelledValue := ""
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		switch request.URL.Query().Get("type") {
+		case "req_acc_g":
+			keyAttempts++
+			if keyAttempts == 1 {
+				response.Header().Set("Content-Type", "text/xml")
+				fmt.Fprint(response, "<camrply><result>err_busy</result></camrply>")
+				return
+			}
+			fmt.Fprint(response, "ok,00000000")
+		case "req_acc_e":
+			pollAttempts++
+			switch pollAttempts {
+			case 1:
+				response.Header().Set("Content-Type", "text/xml")
+				fmt.Fprint(response, "<camrply><result>err_busy</result></camrply>")
+			case 2:
+				fmt.Fprint(response, "err_others_requesting,Camera,normal,0")
+			default:
+				fmt.Fprint(response, "err_user_refused,Camera,normal,0")
+			}
+		case "req_acc_can":
+			cancelledValue = request.URL.Query().Get("value")
+			fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.retryDelay = time.Millisecond
+
+	pairing, err := client.Begin(context.Background(), id, "lumix-autosave", "Camera")
+	if err != nil || keyAttempts != 2 {
+		t.Fatalf("expected err_busy retry on req_acc_g: attempts=%d err=%v", keyAttempts, err)
+	}
+	if res, err := pairing.Poll(context.Background()); err != nil || res.State != "pending" {
+		t.Fatalf("expected pending on XML err_busy: %+v %v", res, err)
+	}
+	if _, err := pairing.Poll(context.Background()); !errors.Is(err, ErrOthersRequesting) {
+		t.Fatalf("expected ErrOthersRequesting, got %v", err)
+	}
+	if _, err := pairing.Poll(context.Background()); !errors.Is(err, ErrUserRefused) {
+		t.Fatalf("expected ErrUserRefused, got %v", err)
+	}
+	if err := pairing.Cancel(context.Background()); err != nil {
+		t.Fatalf("cancel failed: %v", err)
+	}
+	if cancelledValue != encodeValue(id, defaultPairingKey) {
+		t.Fatalf("req_acc_can sent wrong value: %q", cancelledValue)
 	}
 }
 

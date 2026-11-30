@@ -4,11 +4,12 @@ import { shared as ui, formatTime, formatClock } from './core.js'
 import { useLumixApi } from './api.js'
 import UiIcon from './icons.js'
 import BoardView from './views/board.js'
+import GalleryView from './views/gallery.js'
 import ConnectionView from './views/connection.js'
 import ActivityView from './views/activity.js'
 import SettingsModal from './views/settings.js'
 
-const routes = { board: '/', connection: '/connection', activity: '/activity', settings: '/settings' }
+const routes = { board: '/', gallery: '/gallery', connection: '/connection', activity: '/activity', settings: '/settings' }
 
 function viewFromLocation() {
   const path = location.pathname.replace(/\/+$/, '')
@@ -19,7 +20,7 @@ function pushView(view) {
   ui.view = view
   try {
     if (routes[view] === '/') {
-      const root = location.pathname.replace(/\/(connection|activity|settings)\/?$/, '')
+      const root = location.pathname.replace(/\/(gallery|connection|activity|settings)\/?$/, '')
       history.pushState({ view }, '', root || '/')
     } else {
       history.pushState({ view }, '', routes[view])
@@ -41,12 +42,13 @@ const App = {
       </div>
       <nav class="tabs" aria-label="视图">
         <button :class="{active: ui.view === 'board'}" @click="switchView('board')"><UiIcon name="grid"/>总览</button>
+        <button :class="{active: ui.view === 'gallery'}" @click="switchView('gallery')"><UiIcon name="image"/>相机照片</button>
         <button :class="{active: ui.view === 'connection'}" @click="switchView('connection')"><UiIcon name="camera"/>相机连接</button>
         <button :class="{active: ui.view === 'activity'}" @click="switchView('activity')"><UiIcon name="activity"/>同步记录<span class="tab-badge" v-if="task.state === 'running'" aria-label="同步中">●</span></button>
       </nav>
       <div class="actions">
         <button class="ghost icon" title="刷新状态" aria-label="刷新状态" @click="refresh"><UiIcon name="refresh"/></button>
-        <button class="primary" :disabled="task.state === 'running'" @click="startTask"><UiIcon name="play"/>立即同步</button>
+        <button class="primary" :disabled="task.state === 'running'" @click="startTask()"><UiIcon name="play"/>立即同步</button>
       </div>
     </header>
 
@@ -58,9 +60,12 @@ const App = {
     </div>
 
     <BoardView v-if="ui.view === 'board'" :config="config" :pairing="pairing" :task="task"
-      @start-task="startTask" @cancel-task="cancelTask" @view="switchView" @edit="openSettings"/>
+      @start-task="startTask" @cancel-task="cancelTask" @open="switchView('connection')" @view="switchView" @edit="openSettings"/>
+    <GalleryView v-if="ui.view === 'gallery'" :pairing="pairing" :config="config" :task="task"
+      :load-gallery="loadGallery" :thumb-url="thumbUrl"
+      @start-task="onGallerySync" @open-connection="switchView('connection')" @edit-settings="openSettings"/>
     <ConnectionView v-if="ui.view === 'connection'" :pairing="pairing" :config="config"
-      @pair="pairingAction('start')" @edit="openSettings"/>
+      @pair="pairingAction('start')" @cancel="pairingAction('cancel')" @edit="openSettings"/>
     <ActivityView v-if="ui.view === 'activity'" :task="task" @cancel="cancelTask"/>
 
     <footer class="logbar" @click="switchView('activity')">
@@ -75,9 +80,13 @@ const App = {
       @close="closeSettings" @saved="refresh"/>
   </div>
 `,
-  components: { UiIcon, BoardView, ConnectionView, ActivityView, SettingsModal },
+  components: { UiIcon, BoardView, GalleryView, ConnectionView, ActivityView, SettingsModal },
   setup() {
-    const { config, pairing, task, health, error, loadConfig, refresh, saveConfig, pairingAction, startTask, cancelTask } = useLumixApi()
+    const { config, pairing, task, health, error, loadConfig, refresh, saveConfig, pairingAction, startTask, cancelTask, loadGallery, thumbUrl } = useLumixApi()
+    const onGallerySync = async (options) => {
+      await startTask(options)
+      if (!error.message) pushView('activity')
+    }
     ui.view = viewFromLocation()
     if (ui.view === 'settings') { pushView('board'); ui.modal = 'settings' }
     const closeSettings = () => {
@@ -91,21 +100,28 @@ const App = {
     const onPop = () => { ui.view = viewFromLocation() }
     const onKey = (event) => { if (event.key === 'Escape' && ui.modal) closeSettings() }
     let timer = 0
+    const scheduleRefresh = () => {
+      const fast = ['discovering', 'pairing', 'awaiting_confirmation'].includes(pairing.state) || task.state === 'running'
+      timer = setTimeout(async () => {
+        await refresh()
+        if (timer) scheduleRefresh()
+      }, fast ? 1000 : 5000)
+    }
     onMounted(() => {
       loadConfig()
-      refresh()
-      timer = setInterval(refresh, 5000)
+      refresh().finally(() => scheduleRefresh())
       window.addEventListener('popstate', onPop)
       window.addEventListener('keydown', onKey)
     })
     onBeforeUnmount(() => {
-      clearInterval(timer)
+      clearTimeout(timer)
+      timer = 0
       window.removeEventListener('popstate', onPop)
       window.removeEventListener('keydown', onKey)
     })
     return {
       ui, config, pairing, task, health, error, formatTime, formatClock,
-      refresh, saveConfig, pairingAction, startTask, cancelTask,
+      refresh, saveConfig, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, onGallerySync,
       switchView: pushView,
       openSettings: openSettings,
       closeSettings: closeSettings,

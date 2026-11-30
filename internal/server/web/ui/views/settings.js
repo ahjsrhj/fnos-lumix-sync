@@ -74,7 +74,7 @@ export default {
       <label class="field">
         <span>相机地址<em>可选</em></span>
         <div class="input"><UiIcon name="wifi"/><input v-model="draft.cameraAddress" placeholder="留空则自动发现" spellcheck="false"/></div>
-        <small>仅填写主机名或 IP，不包含路径与账号信息。</small>
+        <small>留空则通过 SSDP 自动发现；填写 IP 或主机名则直连探测，不包含路径与账号信息。</small>
       </label>
 
       <p class="modal-warn" v-if="busy"><UiIcon name="alert"/><span>同步进行中，暂不能修改设置。</span></p>

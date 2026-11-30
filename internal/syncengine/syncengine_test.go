@@ -273,3 +273,178 @@ func TestSyncDoesNotTreatSymlinkAsDownloadedFile(t *testing.T) {
 		t.Fatalf("replacement file: %q %v", data, err)
 	}
 }
+
+func TestFullSyncSkipsExistingLocalFilesAndDownloadsMissing(t *testing.T) {
+	items := []MediaItem{
+		{ImageID: "p1", OriginalFileName: "P1000001.JPG", Size: 4},
+		{ImageID: "p2", OriginalFileName: "P1000002.JPG", Size: 4},
+		{ImageID: "p3", OriginalFileName: "P1000003.JPG", Size: 4},
+		{ImageID: "p4", OriginalFileName: "P1000004.JPG", Size: 4},
+	}
+	payloads := map[string][]byte{
+		"p1": []byte("img1"),
+		"p2": []byte("img2"),
+		"p3": []byte("img3"),
+		"p4": []byte("img4"),
+	}
+	root := t.TempDir()
+	targetDir := filepath.Join(root, "photos")
+	if err := os.MkdirAll(targetDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// p1 exists locally (manually copied, not in state store).
+	if err := os.WriteFile(filepath.Join(targetDir, "P1000001.JPG"), []byte("img1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// p3 exists locally and is recorded in state store; p2 is recorded in state store but deleted from disk.
+	if err := os.WriteFile(filepath.Join(targetDir, "P1000003.JPG"), []byte("img3"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenStore(filepath.Join(root, "state", "sync.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	for _, it := range []MediaItem{items[1], items[2]} {
+		if err := store.Put(ItemRecord{
+			Key:              DeduplicationKey("camera-1", it),
+			CameraID:         "camera-1",
+			ImageID:          it.ImageID,
+			OriginalFileName: it.OriginalFileName,
+			Size:             it.Size,
+			TargetPath:       filepath.Join(targetDir, it.OriginalFileName),
+			Status:           StatusCompleted,
+			CompletedAt:      &now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	source := &fakeSource{items: items, payloads: payloads, calls: make(map[string]int)}
+	engine, err := New(source, store, Config{
+		CameraID:  "camera-1",
+		TargetDir: targetDir,
+		Mode:      ModeFull,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	progress, err := engine.Sync(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if progress.Discovered != 4 || progress.Completed != 2 || progress.Skipped != 2 || progress.Failed != 0 {
+		t.Fatalf("unexpected full sync progress: %+v", progress)
+	}
+	if source.calls["p1"] != 0 || source.calls["p3"] != 0 || source.calls["p2"] != 1 || source.calls["p4"] != 1 {
+		t.Fatalf("unexpected download calls: %+v", source.calls)
+	}
+	// Must not create duplicate conflict files for already existing photos.
+	if _, err := os.Stat(filepath.Join(targetDir, "P1000001 (1).JPG")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected duplicate for p1: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, "P1000003 (1).JPG")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected duplicate for p3: %v", err)
+	}
+	for _, tc := range []struct{ name, want string }{
+		{"P1000002.JPG", "img2"},
+		{"P1000004.JPG", "img4"},
+	} {
+		data, err := os.ReadFile(filepath.Join(targetDir, tc.name))
+		if err != nil || string(data) != tc.want {
+			t.Fatalf("missing downloaded file %s: %q %v", tc.name, data, err)
+		}
+	}
+}
+
+func TestIncrementalSyncLocatesLatestLocalAndDownloadsAfter(t *testing.T) {
+	items := []MediaItem{
+		{ImageID: "p1", OriginalFileName: "P1000001.JPG", Size: 4},
+		{ImageID: "p2", OriginalFileName: "P1000002.JPG", Size: 4},
+		{ImageID: "p3", OriginalFileName: "P1000003.JPG", Size: 4},
+		{ImageID: "p4", OriginalFileName: "P1000004.JPG", Size: 4},
+		{ImageID: "p5", OriginalFileName: "P1000005.JPG", Size: 4},
+	}
+	payloads := map[string][]byte{
+		"p1": []byte("img1"),
+		"p2": []byte("img2"),
+		"p3": []byte("img3"),
+		"p4": []byte("img4"),
+		"p5": []byte("img5"),
+	}
+	root := t.TempDir()
+	targetDir := filepath.Join(root, "photos")
+	if err := os.MkdirAll(targetDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// Local has p1 and p3 (p2 was deleted locally; p3 is the latest local photo).
+	if err := os.WriteFile(filepath.Join(targetDir, "P1000001.JPG"), []byte("img1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetDir, "P1000003.JPG"), []byte("img3"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenStore(filepath.Join(root, "state", "sync.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &fakeSource{items: items, payloads: payloads, calls: make(map[string]int)}
+	engine, err := New(source, store, Config{
+		CameraID:  "camera-1",
+		TargetDir: targetDir,
+		Mode:      ModeIncremental,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	progress, err := engine.Sync(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if progress.Discovered != 2 || progress.Completed != 2 || progress.Skipped != 0 || progress.Failed != 0 {
+		t.Fatalf("unexpected incremental progress: %+v", progress)
+	}
+	// Only p4 and p5 should be downloaded; deleted p2 must NOT be re-downloaded.
+	if source.calls["p2"] != 0 || source.calls["p3"] != 0 || source.calls["p4"] != 1 || source.calls["p5"] != 1 {
+		t.Fatalf("unexpected incremental calls: %+v", source.calls)
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, "P1000002.JPG")); !os.IsNotExist(err) {
+		t.Fatalf("incremental sync should not resurrect deleted older photo p2")
+	}
+
+	// Second incremental sync when already up to date downloads nothing.
+	progress, err = engine.Sync(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if progress.Discovered != 0 || progress.Completed != 0 || progress.Skipped != 0 || progress.Failed != 0 {
+		t.Fatalf("expected no-op second incremental sync, got %+v", progress)
+	}
+}
+
+func TestIncrementalSyncDownloadsAllWhenLocalEmpty(t *testing.T) {
+	items := []MediaItem{
+		{ImageID: "p1", OriginalFileName: "P1000001.JPG", Size: 4},
+		{ImageID: "p2", OriginalFileName: "P1000002.JPG", Size: 4},
+	}
+	payloads := map[string][]byte{"p1": []byte("img1"), "p2": []byte("img2")}
+	root := t.TempDir()
+	store, err := OpenStore(filepath.Join(root, "state", "sync.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &fakeSource{items: items, payloads: payloads, calls: make(map[string]int)}
+	engine, err := New(source, store, Config{
+		CameraID:  "camera-1",
+		TargetDir: filepath.Join(root, "photos"),
+		Mode:      ModeIncremental,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	progress, err := engine.Sync(context.Background())
+	if err != nil || progress.Discovered != 2 || progress.Completed != 2 {
+		t.Fatalf("unexpected initial incremental progress: %+v %v", progress, err)
+	}
+}

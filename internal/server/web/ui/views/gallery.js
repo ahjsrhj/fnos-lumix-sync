@@ -1,0 +1,442 @@
+// Vue is loaded globally by index.html.
+const { ref, reactive, computed, watch, onMounted, onBeforeUnmount } = window.Vue
+import UiIcon from '../icons.js'
+
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return '—'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function formatPhotoDate(raw) {
+  if (!raw) return '—'
+  // Panasonic DC-S9 emits local timestamps like "2026-06-19T16:48:51+127:127" (invalid TZ offset).
+  const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/.exec(raw.trim())
+  if (match) return `${match[1]}/${match[2]}/${match[3]} ${match[4]}:${match[5]}`
+  const date = new Date(raw)
+  if (Number.isNaN(date.getTime())) return raw.slice(0, 16)
+  return date.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+}
+
+export default {
+  name: 'GalleryView',
+  components: { UiIcon },
+  props: {
+    pairing: Object,
+    config: Object,
+    task: Object,
+    loadGallery: Function,
+    thumbUrl: Function,
+  },
+  emits: ['start-task', 'open-connection', 'edit-settings'],
+  setup(props, { emit }) {
+    const pageSize = 24
+    const loading = ref(false)
+    const errorMsg = ref('')
+    const order = ref('desc')
+    const jumpInput = ref('1')
+    const stageEl = ref(null)
+    const data = reactive({
+      objectId: '0',
+      order: 'desc',
+      start: 0,
+      limit: pageSize,
+      returned: 0,
+      total: 0,
+      containers: [],
+      items: [],
+      camera: '',
+    })
+    const breadcrumbs = ref([{ id: '0', title: '相机存储' }])
+    const selected = ref(new Set())
+    const brokenThumbs = ref(new Set())
+    const lightboxIndex = ref(-1)
+
+    const busy = computed(() => props.task.state === 'running')
+    const selectedCount = computed(() => selected.value.size)
+    const allPageSelected = computed(() => data.items.length > 0 && data.items.every((item) => selected.value.has(item.id)))
+    const pageIndex = computed(() => Math.floor(data.start / pageSize) + 1)
+    const totalPages = computed(() => Math.max(1, Math.ceil((data.total || 0) / pageSize)))
+    const activeItem = computed(() => (lightboxIndex.value >= 0 && lightboxIndex.value < data.items.length ? data.items[lightboxIndex.value] : null))
+    const pageTokens = computed(() => {
+      const total = totalPages.value
+      const cur = pageIndex.value
+      if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1)
+      const pages = new Set([1, total, cur, cur - 1, cur + 1])
+      if (cur <= 3) { pages.add(2); pages.add(3); pages.add(4) }
+      if (cur >= total - 2) { pages.add(total - 1); pages.add(total - 2); pages.add(total - 3) }
+      const sorted = Array.from(pages).filter((p) => p >= 1 && p <= total).sort((a, b) => a - b)
+      const tokens = []
+      for (let i = 0; i < sorted.length; i++) {
+        if (i > 0 && sorted[i] - sorted[i - 1] > 1) tokens.push('…')
+        tokens.push(sorted[i])
+      }
+      return tokens
+    })
+
+    async function fetchPage(objectId, start, refresh = false) {
+      if (!props.pairing.paired) return
+      loading.value = true
+      errorMsg.value = ''
+      try {
+        const res = await props.loadGallery({ objectId, start, limit: pageSize, order: order.value, refresh })
+        data.objectId = res.objectId || objectId
+        data.order = res.order || order.value
+        data.start = res.start || 0
+        data.limit = res.limit || pageSize
+        data.returned = res.returned || 0
+        data.total = res.total || 0
+        data.containers = res.containers || []
+        data.items = res.items || []
+        data.camera = res.camera || ''
+        jumpInput.value = String(Math.floor(data.start / pageSize) + 1)
+        brokenThumbs.value = new Set()
+        lightboxIndex.value = -1
+        if (stageEl.value) stageEl.value.scrollTop = 0
+      } catch (err) {
+        errorMsg.value = err.message || '读取相机照片失败。'
+      } finally {
+        loading.value = false
+      }
+    }
+
+    function toggleOrder() {
+      order.value = order.value === 'desc' ? 'asc' : 'desc'
+      fetchPage(data.objectId, 0, false)
+    }
+
+    function goToPage(page) {
+      if (loading.value) return
+      const target = Math.min(totalPages.value, Math.max(1, Math.floor(Number(page) || 1)))
+      jumpInput.value = String(target)
+      const targetStart = (target - 1) * pageSize
+      if (targetStart === data.start) return
+      fetchPage(data.objectId, targetStart, false)
+    }
+
+    function jumpToInput() {
+      goToPage(jumpInput.value)
+    }
+
+    function openFolder(folder) {
+      breadcrumbs.value = [...breadcrumbs.value, { id: folder.id, title: folder.title }]
+      fetchPage(folder.id, 0, false)
+    }
+
+    function jumpBreadcrumb(index) {
+      const target = breadcrumbs.value[index]
+      if (!target) return
+      breadcrumbs.value = breadcrumbs.value.slice(0, index + 1)
+      fetchPage(target.id, 0, false)
+    }
+
+    function toggleSelect(id) {
+      const next = new Set(selected.value)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      selected.value = next
+    }
+
+    function toggleSelectPage() {
+      const next = new Set(selected.value)
+      if (allPageSelected.value) {
+        for (const item of data.items) next.delete(item.id)
+      } else {
+        for (const item of data.items) next.add(item.id)
+      }
+      selected.value = next
+    }
+
+    function clearSelection() {
+      selected.value = new Set()
+    }
+
+    function onThumbError(id) {
+      const next = new Set(brokenThumbs.value)
+      next.add(id)
+      brokenThumbs.value = next
+    }
+
+    function openLightbox(index) {
+      lightboxIndex.value = index
+    }
+
+    function closeLightbox() {
+      lightboxIndex.value = -1
+    }
+
+    function stepLightbox(delta) {
+      if (lightboxIndex.value < 0) return
+      const next = lightboxIndex.value + delta
+      if (next >= 0 && next < data.items.length) lightboxIndex.value = next
+    }
+
+    function syncSelected() {
+      if (selected.value.size === 0) return
+      emit('start-task', { mode: 'selected', itemIds: Array.from(selected.value) })
+    }
+
+    function syncSingle(item) {
+      if (!item) return
+      closeLightbox()
+      emit('start-task', { mode: 'selected', itemIds: [item.id] })
+    }
+
+    function syncIncremental() {
+      emit('start-task', { mode: 'incremental' })
+    }
+
+    function syncFull() {
+      emit('start-task', { mode: 'full' })
+    }
+
+    function prevPage() {
+      if (data.start <= 0 || loading.value) return
+      fetchPage(data.objectId, Math.max(0, data.start - pageSize), false)
+    }
+
+    function nextPage() {
+      if (data.start + data.returned >= data.total || loading.value) return
+      fetchPage(data.objectId, data.start + pageSize, false)
+    }
+
+    function onKey(event) {
+      if (lightboxIndex.value < 0) return
+      if (event.key === 'Escape') {
+        event.stopPropagation()
+        closeLightbox()
+      } else if (event.key === 'ArrowLeft') {
+        stepLightbox(-1)
+      } else if (event.key === 'ArrowRight') {
+        stepLightbox(1)
+      }
+    }
+
+    watch(() => props.pairing.paired, (paired) => {
+      if (paired && data.items.length === 0 && data.containers.length === 0 && !loading.value) {
+        fetchPage('0', 0, false)
+      }
+    })
+
+    onMounted(() => {
+      window.addEventListener('keydown', onKey)
+      if (props.pairing.paired) {
+        fetchPage('0', 0, false)
+      }
+    })
+
+    onBeforeUnmount(() => {
+      window.removeEventListener('keydown', onKey)
+    })
+
+    return {
+      loading, errorMsg, order, jumpInput, stageEl, data, breadcrumbs, selected, brokenThumbs, lightboxIndex,
+      busy, selectedCount, allPageSelected, pageIndex, totalPages, pageTokens, activeItem,
+      fetchPage, toggleOrder, goToPage, jumpToInput, openFolder, jumpBreadcrumb, toggleSelect, toggleSelectPage, clearSelection,
+      onThumbError, openLightbox, closeLightbox, stepLightbox,
+      syncSelected, syncSingle, syncIncremental, syncFull, prevPage, nextPage,
+      formatBytes, formatPhotoDate,
+    }
+  },
+  template: `
+<section class="page gallery-page">
+  <header class="page-head gallery-head">
+    <div>
+      <span class="kicker">CAMERA GALLERY</span>
+      <h2>相机照片</h2>
+      <p v-if="pairing.paired">
+        {{ data.camera || pairing.camera || 'LUMIX' }} · 共 {{ data.total }} 项
+        <template v-if="selectedCount"> · 已选 <b>{{ selectedCount }}</b> 张</template>
+      </p>
+      <p v-else>浏览相机 SD 卡中的照片与缩略图，支持按需勾选同步、增量同步或全量同步。</p>
+    </div>
+
+    <div class="gallery-toolbar" v-if="pairing.paired">
+      <button class="ghost mini-btn" :disabled="loading || busy" @click="toggleOrder" title="切换照片排序方式">
+        {{ order === 'desc' ? '由新到旧 ↓' : '由旧到新 ↑' }}
+      </button>
+      <button class="ghost mini-btn" :disabled="loading || busy" @click="fetchPage(data.objectId, data.start, true)">
+        <UiIcon name="refresh"/>刷新
+      </button>
+      <button class="ghost mini-btn" v-if="data.items.length" :disabled="loading" @click="toggleSelectPage">
+        <UiIcon name="check"/>{{ allPageSelected ? '取消全选' : '全选本页' }}
+      </button>
+      <button class="ghost mini-btn" v-if="selectedCount" @click="clearSelection">
+        清空 ({{ selectedCount }})
+      </button>
+      <button class="primary mini-btn" v-if="selectedCount" :disabled="busy" @click="syncSelected">
+        <UiIcon name="play"/>同步选中 ({{ selectedCount }})
+      </button>
+      <button class="ghost mini-btn" :disabled="busy" title="定位本地最新照片在相机中的位置，仅拉取该照片之后的新增照片" @click="syncIncremental">
+        <UiIcon name="bolt"/>增量同步
+      </button>
+      <button class="ghost mini-btn" :disabled="busy" title="对比本地目录与相机全部照片，仅下载缺失照片并跳过已存在文件" @click="syncFull">
+        <UiIcon name="save"/>全量同步
+      </button>
+    </div>
+  </header>
+
+  <div class="gallery-shell panel">
+    <div class="gallery-nav" v-if="pairing.paired && (breadcrumbs.length > 1 || data.containers.length)">
+      <div class="breadcrumbs">
+        <template v-for="(crumb, idx) in breadcrumbs" :key="crumb.id + '-' + idx">
+          <span v-if="idx > 0" class="crumb-sep">/</span>
+          <button class="crumb-btn" :class="{current: idx === breadcrumbs.length - 1}" @click="jumpBreadcrumb(idx)">
+            {{ crumb.title }}
+          </button>
+        </template>
+      </div>
+      <div class="folder-chips" v-if="data.containers.length">
+        <button v-for="folder in data.containers" :key="folder.id" class="folder-chip" @click="openFolder(folder)">
+          <UiIcon name="folder"/><span>{{ folder.title }}</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="gallery-stage" ref="stageEl">
+      <div class="gallery-empty" v-if="!pairing.paired">
+        <span class="empty-icon"><UiIcon name="camera"/></span>
+        <strong>尚未连接相机</strong>
+        <p>请先在「相机连接」页完成局域网配对；打开照片浏览时会自动将相机切换到回放模式。</p>
+        <button class="primary" @click="$emit('open-connection')"><UiIcon name="connect"/>前往相机连接</button>
+      </div>
+
+      <div class="gallery-empty" v-else-if="loading && data.items.length === 0 && data.containers.length === 0">
+        <span class="empty-icon busy"><UiIcon name="refresh"/></span>
+        <strong>正在读取相机图库…</strong>
+        <p>首次浏览会自动切换相机到回放模式并等待 SD 卡媒体库就绪，请稍候。</p>
+      </div>
+
+      <div class="gallery-empty" v-else-if="errorMsg">
+        <span class="empty-icon alert"><UiIcon name="alert"/></span>
+        <strong>无法加载照片列表</strong>
+        <p>{{ errorMsg }}</p>
+        <button class="primary" @click="fetchPage(data.objectId, data.start, true)"><UiIcon name="refresh"/>重试</button>
+      </div>
+
+      <div class="gallery-empty" v-else-if="data.items.length === 0 && data.containers.length === 0">
+        <span class="empty-icon"><UiIcon name="image"/></span>
+        <strong>当前目录没有照片</strong>
+        <p>相机存储卡中没有可显示的媒体文件，或可点击刷新重新读取。</p>
+      </div>
+
+      <div class="photo-grid" v-else-if="data.items.length > 0" :class="{loading}">
+        <article
+          v-for="(item, idx) in data.items"
+          :key="item.id"
+          class="photo-card"
+          :class="{selected: selected.has(item.id)}"
+        >
+          <div class="photo-thumb" @click="openLightbox(idx)">
+            <img
+              v-if="item.hasThumb && !brokenThumbs.has(item.id)"
+              :src="thumbUrl(item.id, 'thumb')"
+              :alt="item.title"
+              loading="lazy"
+              decoding="async"
+              @error="onThumbError(item.id)"
+            />
+            <div v-else class="photo-placeholder">
+              <UiIcon :name="item.kind === 'video' ? 'play' : 'image'"/>
+              <span>{{ item.formats.join(' + ') }}</span>
+            </div>
+
+            <button
+              class="photo-check"
+              :class="{checked: selected.has(item.id)}"
+              :aria-label="selected.has(item.id) ? '取消选中' : '选中照片'"
+              @click.stop="toggleSelect(item.id)"
+            >
+              <UiIcon v-if="selected.has(item.id)" name="check"/>
+            </button>
+
+            <div class="photo-badges">
+              <span v-if="item.synced" class="badge-pill synced">已同步</span>
+              <span class="badge-pill fmt">{{ item.formats.join('+') }}</span>
+            </div>
+          </div>
+
+          <div class="photo-meta" @click="toggleSelect(item.id)">
+            <strong :title="item.title">{{ item.title }}</strong>
+            <div class="photo-sub">
+              <span>{{ formatPhotoDate(item.date) }}</span>
+              <span class="mono">{{ formatBytes(item.size) }}</span>
+            </div>
+          </div>
+        </article>
+      </div>
+    </div>
+
+    <footer class="gallery-foot" v-if="pairing.paired && data.total > 0">
+      <span class="mono gallery-range">
+        显示 {{ data.start + 1 }}–{{ data.start + data.returned }} / 共 {{ data.total }} 项
+        <template v-if="!config.targetDirectory"> · <button class="link" @click="$emit('edit-settings')">尚未设置目标目录</button></template>
+      </span>
+      <div class="pager">
+        <button class="ghost mini" :disabled="pageIndex <= 1 || loading" @click="prevPage">上一页</button>
+        <div class="page-pills" role="navigation" aria-label="分页导航">
+          <template v-for="(token, idx) in pageTokens" :key="String(token) + '-' + idx">
+            <span v-if="token === '…'" class="page-ellipsis">…</span>
+            <button
+              v-else
+              class="page-pill mono"
+              :class="{active: token === pageIndex}"
+              :disabled="loading"
+              @click="goToPage(token)"
+            >{{ token }}</button>
+          </template>
+        </div>
+        <button class="ghost mini" :disabled="pageIndex >= totalPages || loading" @click="nextPage">下一页</button>
+        <form class="pager-jump" @submit.prevent="jumpToInput">
+          <span>跳至</span>
+          <input
+            type="number"
+            inputmode="numeric"
+            min="1"
+            :max="totalPages"
+            v-model="jumpInput"
+            :disabled="loading"
+            aria-label="跳转页码"
+          />
+          <span>/ {{ totalPages }} 页</span>
+          <button type="submit" class="ghost mini" :disabled="loading">跳转</button>
+        </form>
+      </div>
+    </footer>
+  </div>
+
+  <div class="overlay" v-if="activeItem" @click.self="closeLightbox">
+    <div class="lightbox">
+      <header class="lightbox-head">
+        <div>
+          <strong>{{ activeItem.title }}</strong>
+          <small>{{ formatPhotoDate(activeItem.date) }} · {{ activeItem.formats.join(' + ') }} · {{ formatBytes(activeItem.size) }}<template v-if="activeItem.rawSize && activeItem.rawSize !== activeItem.size"> (RAW {{ formatBytes(activeItem.rawSize) }})</template></small>
+        </div>
+        <div class="lightbox-actions">
+          <span v-if="activeItem.synced" class="badge-pill synced">已同步</span>
+          <button class="ghost mini-btn" @click="toggleSelect(activeItem.id)">
+            <UiIcon name="check"/>{{ selected.has(activeItem.id) ? '已选中' : '选中' }}
+          </button>
+          <button class="primary mini-btn" :disabled="busy" @click="syncSingle(activeItem)">
+            <UiIcon name="play"/>同步这张
+          </button>
+          <button class="ghost icon" aria-label="关闭预览" @click="closeLightbox"><UiIcon name="close"/></button>
+        </div>
+      </header>
+      <div class="lightbox-body">
+        <button class="lightbox-nav prev" :disabled="lightboxIndex <= 0" aria-label="上一张" @click="stepLightbox(-1)">‹</button>
+        <img
+          v-if="activeItem.hasPreview"
+          :src="thumbUrl(activeItem.id, 'preview')"
+          :alt="activeItem.title"
+        />
+        <div v-else class="photo-placeholder large">
+          <UiIcon name="image"/><span>此媒体无预览图</span>
+        </div>
+        <button class="lightbox-nav next" :disabled="lightboxIndex >= data.items.length - 1" aria-label="下一张" @click="stepLightbox(1)">›</button>
+      </div>
+    </div>
+  </div>
+</section>`,
+}
