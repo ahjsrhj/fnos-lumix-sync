@@ -36,18 +36,17 @@ func TestClientIDPersistsPrivately(t *testing.T) {
 }
 
 func TestPairingWorkflowReusesKeyAndMonitorsConnection(t *testing.T) {
-	var keyCalls atomic.Int32
-	var pollCalls atomic.Int32
-	var online atomic.Bool
-	online.Store(true)
+	var keyCalls int32
+	var pollCalls int32
+	var online int32 = 1
 
 	camera := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		switch request.URL.Query().Get("type") {
 		case "req_acc_g":
-			keyCalls.Add(1)
+			atomic.AddInt32(&keyCalls, 1)
 			fmt.Fprint(response, "ok,12345678")
 		case "req_acc_e":
-			n := pollCalls.Add(1)
+			n := atomic.AddInt32(&pollCalls, 1)
 			switch n {
 			case 1:
 				fmt.Fprint(response, "ok_under_research_no_msg,")
@@ -60,7 +59,7 @@ func TestPairingWorkflowReusesKeyAndMonitorsConnection(t *testing.T) {
 			if request.Header.Get("X-SESSION_ID") != "private-session" {
 				t.Error("session missing")
 			}
-			if !online.Load() {
+			if atomic.LoadInt32(&online) == 0 {
 				http.Error(response, "offline", http.StatusServiceUnavailable)
 				return
 			}
@@ -100,12 +99,12 @@ func TestPairingWorkflowReusesKeyAndMonitorsConnection(t *testing.T) {
 		t.Fatal("pairing did not finish")
 	}
 	// Must call req_acc_g only ONCE across ok_under_research_no_msg + ok_under_research + ok.
-	if got := keyCalls.Load(); got != 1 {
+	if got := atomic.LoadInt32(&keyCalls); got != 1 {
 		t.Fatalf("expected req_acc_g to be called once, got %d", got)
 	}
 
 	// Simulate camera going offline and verify keep-alive monitor marks Connected=false.
-	online.Store(false)
+	atomic.StoreInt32(&online, 0)
 	disconnectDeadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(disconnectDeadline) {
 		status := runtime.PairingStatus()
