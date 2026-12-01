@@ -51,13 +51,13 @@ function pushView(view) {
 
 const App = {
   template: `
-  <div class="app">
+  <div class="app" :class="'view-' + ui.view">
     <header class="topbar">
       <div class="brand" @click="switchView('board')" role="button" tabindex="0" @keydown.enter="switchView('board')">
         <span class="brand-star" aria-hidden="true">✦</span>
         <span class="brand-name">
-          <strong>LUMIX Sync</strong>
-          <small>PANASONIC · FNOS</small>
+          <strong>松下同步</strong>
+          <small>LUMIX · FNOS</small>
         </span>
       </div>
 
@@ -93,7 +93,7 @@ const App = {
       <BoardView v-if="ui.view === 'board'" :config="config" :fs-context="fsContext" :host="host" :pairing="pairing" :task="task"
         @start-task="startTask" @cancel-task="cancelTask" @open="switchView('connection')" @view="switchView" @edit="openSettings" @open-folder="openTargetFolder"/>
       <GalleryView v-if="ui.view === 'gallery'" :pairing="pairing" :config="config" :task="task"
-        :load-gallery="loadGallery" :thumb-url="thumbUrl"
+        :load-gallery="loadGallery" :thumb-url="thumbUrl" :delete-photos="deleteGalleryPhotos"
         @start-task="onGallerySync" @open-connection="switchView('connection')" @edit-settings="openSettings"/>
       <ConnectionView v-if="ui.view === 'connection'" :pairing="pairing" :config="config"
         @pair="pairingAction('start')" @cancel="pairingAction('cancel')" @edit="openSettings"/>
@@ -138,7 +138,7 @@ const App = {
 `,
   components: { UiIcon, BoardView, GalleryView, ConnectionView, ActivityView, SettingsModal },
   setup() {
-    const { config, fsContext, pairing, task, health, error, setLanguage, loadConfig, loadFsContext, listFsDir, createFsDir, refresh, saveConfig, pairingAction, startTask, cancelTask, loadGallery, thumbUrl } = useLumixApi()
+    const { config, fsContext, pairing, task, health, error, setLanguage, loadConfig, loadFsContext, listFsDir, createFsDir, refresh, saveConfig, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, deleteGalleryPhotos } = useLumixApi()
     const host = reactive({ connected: false, theme: 'light', language: '' })
     const appBasePath = basePath()
     let disposeHost = null
@@ -149,13 +149,13 @@ const App = {
     }
 
     const syncHostTitle = () => {
-      let title = 'LUMIX Sync'
+      let title = '松下同步'
       if (task.state === 'running') {
         const done = (task.completed || 0) + (task.skipped || 0) + (task.failed || 0)
         const pct = task.discovered ? Math.min(100, Math.round((done / task.discovered) * 100)) : 0
-        title = `LUMIX Sync · 同步中 ${pct}%`
+        title = `松下同步 · 同步中 ${pct}%`
       } else if (ui.view !== 'board' && viewTitles[ui.view]) {
-        title = `LUMIX Sync · ${viewTitles[ui.view]}`
+        title = `松下同步 · ${viewTitles[ui.view]}`
       }
       setHostTitle(title, fsContext.appName || 'lumixsync')
     }
@@ -232,7 +232,7 @@ const App = {
     })
     return {
       ui, config, fsContext, host, appBasePath, pairing, task, health, error, formatTime, formatClock,
-      refresh, saveConfig, loadFsContext, listFsDir, createFsDir, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, onGallerySync, openTargetFolder,
+      refresh, saveConfig, loadFsContext, listFsDir, createFsDir, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, deleteGalleryPhotos, onGallerySync, openTargetFolder,
       switchView: pushView,
       openSettings: openSettings,
       closeSettings: closeSettings,

@@ -109,24 +109,7 @@ func (gallery *GalleryClient) Browse(ctx context.Context, objectID string, start
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-		upnpErr := &UPnPError{HTTPStatus: response.StatusCode}
-		var fault struct {
-			Body struct {
-				Fault struct {
-					Detail struct {
-						Error struct {
-							Code        int    `xml:"errorCode"`
-							Description string `xml:"errorDescription"`
-						} `xml:"UPnPError"`
-					} `xml:"detail"`
-				} `xml:"Fault"`
-			} `xml:"Body"`
-		}
-		if xml.Unmarshal(errBody, &fault) == nil && fault.Body.Fault.Detail.Error.Code > 0 {
-			upnpErr.Code = fault.Body.Fault.Detail.Error.Code
-			upnpErr.Description = strings.TrimSpace(fault.Body.Fault.Detail.Error.Description)
-		}
-		return GalleryPage{}, upnpErr
+		return GalleryPage{}, parseUPnPFault(response.StatusCode, errBody)
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, 4<<20+1))
 	if err != nil || len(data) > 4<<20 {
@@ -202,4 +185,73 @@ func (gallery *GalleryClient) ListChildren(ctx context.Context, objectID string,
 			return GalleryPage{}, errors.New("gallery returned an incomplete page")
 		}
 	}
+}
+
+// DestroyObject invokes UPnP ContentDirectory:1#DestroyObject to delete a media object from the camera,
+// matching Panasonic libdlnaCore.so DM_CDS_DestroyObject.
+func (gallery *GalleryClient) DestroyObject(ctx context.Context, objectID string) error {
+	if objectID == "" || len(objectID) > 256 {
+		return errors.New("invalid gallery object ID")
+	}
+	var escaped bytes.Buffer
+	if err := xml.EscapeText(&escaped, []byte(objectID)); err != nil {
+		return errors.New("invalid object ID")
+	}
+	body := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:DestroyObject xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1"><ObjectID>%s</ObjectID></u:DestroyObject></s:Body></s:Envelope>`, escaped.String())
+	endpoint := *gallery.origin
+	endpoint.Path = gallery.controlPath
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), strings.NewReader(body))
+	if err != nil {
+		return errors.New("invalid gallery delete request")
+	}
+	request.Header.Set("User-Agent", "Panasonic MIL DLNA CP UPnP/1.0")
+	request.Header.Set("Accept-Charset", "UTF-8")
+	request.Header.Set("Content-Type", `text/xml; charset="utf-8"`)
+	request.Header.Set("SOAPAction", `"urn:schemas-upnp-org:service:ContentDirectory:1#DestroyObject"`)
+	response, err := gallery.client.Do(request)
+	if err != nil {
+		return errors.New("gallery delete request failed")
+	}
+	defer response.Body.Close()
+	data, readErr := io.ReadAll(io.LimitReader(response.Body, 65537))
+	if response.StatusCode != http.StatusOK {
+		return parseUPnPFault(response.StatusCode, data)
+	}
+	if readErr != nil || len(data) > 65536 {
+		return errors.New("invalid gallery delete response")
+	}
+	if fault := extractUPnPFault(response.StatusCode, data); fault != nil {
+		return fault
+	}
+	return nil
+}
+
+func parseUPnPFault(status int, body []byte) *UPnPError {
+	if fault := extractUPnPFault(status, body); fault != nil {
+		return fault
+	}
+	return &UPnPError{HTTPStatus: status}
+}
+
+func extractUPnPFault(status int, body []byte) *UPnPError {
+	var fault struct {
+		Body struct {
+			Fault struct {
+				Detail struct {
+					Error struct {
+						Code        int    `xml:"errorCode"`
+						Description string `xml:"errorDescription"`
+					} `xml:"UPnPError"`
+				} `xml:"detail"`
+			} `xml:"Fault"`
+		} `xml:"Body"`
+	}
+	if xml.Unmarshal(body, &fault) == nil && fault.Body.Fault.Detail.Error.Code > 0 {
+		return &UPnPError{
+			HTTPStatus:  status,
+			Code:        fault.Body.Fault.Detail.Error.Code,
+			Description: strings.TrimSpace(fault.Body.Fault.Detail.Error.Description),
+		}
+	}
+	return nil
 }

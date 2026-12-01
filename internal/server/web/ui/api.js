@@ -171,9 +171,21 @@ export function useLumixApi() {
     return api(`/api/gallery?${params.toString()}`)
   }
 
-  function thumbUrl(id, size = 'thumb') {
+  function thumbUrl(id, size = 'thumb', sourceHint = '') {
     const params = new URLSearchParams({ id: String(id), size })
+    if (sourceHint) params.set('src', String(sourceHint))
     return `${base}/api/gallery/thumb?${params.toString()}`
+  }
+
+  async function deleteGalleryPhotos({ itemIds, target }) {
+    return api('/api/gallery/delete', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: JSON.stringify({ itemIds, target }),
+    })
   }
 
   async function cancelTask() {
@@ -186,5 +198,5 @@ export function useLumixApi() {
     await refresh()
   }
 
-  return { config, fsContext, pairing, task, health, error, setLanguage, refresh, loadConfig, loadFsContext, listFsDir, createFsDir, saveConfig, pairingAction, startTask, cancelTask, loadGallery, thumbUrl }
+  return { config, fsContext, pairing, task, health, error, setLanguage, refresh, loadConfig, loadFsContext, listFsDir, createFsDir, saveConfig, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, deleteGalleryPhotos }
 }

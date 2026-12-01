@@ -28,6 +28,7 @@ export default {
     task: Object,
     loadGallery: Function,
     thumbUrl: Function,
+    deletePhotos: Function,
   },
   emits: ['start-task', 'open-connection', 'edit-settings'],
   setup(props, { emit }) {
@@ -50,11 +51,33 @@ export default {
     })
     const breadcrumbs = ref([{ id: '0', title: '相机存储' }])
     const selected = ref(new Set())
+    const selectedMeta = ref(new Map())
     const brokenThumbs = ref(new Set())
     const lightboxIndex = ref(-1)
+    const actionNotice = reactive({ tone: '', text: '' })
+    let noticeTimer = 0
+
+    const deleteDialog = reactive({
+      open: false,
+      mode: 'selected',
+      items: [],
+      syncedCount: 0,
+      deleteCamera: false,
+      deleteNas: false,
+      submitting: false,
+      error: '',
+    })
 
     const busy = computed(() => props.task.state === 'running')
     const selectedCount = computed(() => selected.value.size)
+    const selectedSyncedCount = computed(() => {
+      let count = 0
+      for (const id of selected.value) {
+        const meta = selectedMeta.value.get(id)
+        if (meta && meta.synced) count++
+      }
+      return count
+    })
     const allPageSelected = computed(() => data.items.length > 0 && data.items.every((item) => selected.value.has(item.id)))
     const pageIndex = computed(() => Math.floor(data.start / pageSize) + 1)
     const totalPages = computed(() => Math.max(1, Math.ceil((data.total || 0) / pageSize)))
@@ -75,7 +98,68 @@ export default {
       return tokens
     })
 
-    async function fetchPage(objectId, start, refresh = false) {
+    const canConfirmDelete = computed(() => {
+      if (!deleteDialog.open || deleteDialog.submitting || deleteDialog.items.length === 0) return false
+      return deleteDialog.deleteCamera || (deleteDialog.syncedCount > 0 && deleteDialog.deleteNas)
+    })
+
+    const deleteConfirmLabel = computed(() => {
+      if (deleteDialog.submitting) return '正在删除…'
+      const delCam = deleteDialog.deleteCamera
+      const delNas = deleteDialog.syncedCount > 0 && deleteDialog.deleteNas
+      if (delCam && delNas) return '确认同时删除相机和 NAS'
+      if (delCam) return '确认删除相机照片'
+      if (delNas) return '确认删除 NAS 照片'
+      return '请先选择删除范围'
+    })
+
+    const deleteWarningText = computed(() => {
+      const delCam = deleteDialog.deleteCamera
+      const delNas = deleteDialog.syncedCount > 0 && deleteDialog.deleteNas
+      if (delCam && delNas) {
+        return '二次确认：将同时永久删除相机存储卡上的原图和 NAS 已同步文件，此操作不可撤销。'
+      }
+      if (delCam && deleteDialog.syncedCount === 0) {
+        return '二次确认：所选照片尚未同步到 NAS，从相机永久删除后将彻底丢失且无法恢复。'
+      }
+      if (delCam) {
+        return '二次确认：照片将从相机存储卡永久删除且无法恢复，请确认已完成备份。'
+      }
+      if (delNas) {
+        return '二次确认：将从 NAS 保存目录永久删除已同步的本地文件，相机中的原图不受影响。'
+      }
+      return '请至少勾选一项要删除的位置（相机照片或 NAS 照片）。'
+    })
+
+    function showNotice(tone, text) {
+      if (noticeTimer) {
+        clearTimeout(noticeTimer)
+        noticeTimer = 0
+      }
+      actionNotice.tone = tone
+      actionNotice.text = text
+      if (tone === 'ok') {
+        noticeTimer = setTimeout(() => {
+          actionNotice.text = ''
+          noticeTimer = 0
+        }, 5000)
+      }
+    }
+
+    function clearNotice() {
+      if (noticeTimer) {
+        clearTimeout(noticeTimer)
+        noticeTimer = 0
+      }
+      actionNotice.text = ''
+    }
+
+    function photoThumbUrl(item, size = 'thumb') {
+      if (!item) return ''
+      return props.thumbUrl(item.id, size, item.synced ? 'nas' : 'cam')
+    }
+
+    async function fetchPage(objectId, start, refresh = false, opts = {}) {
       if (!props.pairing.paired) return
       loading.value = true
       errorMsg.value = ''
@@ -92,8 +176,24 @@ export default {
         data.camera = res.camera || ''
         jumpInput.value = String(Math.floor(data.start / pageSize) + 1)
         brokenThumbs.value = new Set()
-        lightboxIndex.value = -1
-        if (stageEl.value) stageEl.value.scrollTop = 0
+
+        // Keep selectedMeta synced with latest item metadata from server.
+        if (selectedMeta.value.size > 0) {
+          const nextMeta = new Map(selectedMeta.value)
+          for (const item of data.items) {
+            if (nextMeta.has(item.id)) {
+              nextMeta.set(item.id, { id: item.id, title: item.title, synced: Boolean(item.synced) })
+            }
+          }
+          selectedMeta.value = nextMeta
+        }
+
+        if (typeof opts.preserveLightboxIndex === 'number' && opts.preserveLightboxIndex >= 0 && data.items.length > 0) {
+          lightboxIndex.value = Math.min(opts.preserveLightboxIndex, data.items.length - 1)
+        } else {
+          lightboxIndex.value = -1
+        }
+        if (!opts.keepScroll && stageEl.value) stageEl.value.scrollTop = 0
       } catch (err) {
         errorMsg.value = err.message || '读取相机照片失败。'
       } finally {
@@ -131,25 +231,43 @@ export default {
       fetchPage(target.id, 0, false)
     }
 
-    function toggleSelect(id) {
+    function toggleSelect(itemOrId) {
+      const id = typeof itemOrId === 'string' ? itemOrId : itemOrId.id
+      const item = typeof itemOrId === 'string' ? data.items.find((it) => it.id === id) : itemOrId
       const next = new Set(selected.value)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
+      const nextMeta = new Map(selectedMeta.value)
+      if (next.has(id)) {
+        next.delete(id)
+        nextMeta.delete(id)
+      } else {
+        next.add(id)
+        nextMeta.set(id, { id, title: item ? item.title : id, synced: Boolean(item && item.synced) })
+      }
       selected.value = next
+      selectedMeta.value = nextMeta
     }
 
     function toggleSelectPage() {
       const next = new Set(selected.value)
+      const nextMeta = new Map(selectedMeta.value)
       if (allPageSelected.value) {
-        for (const item of data.items) next.delete(item.id)
+        for (const item of data.items) {
+          next.delete(item.id)
+          nextMeta.delete(item.id)
+        }
       } else {
-        for (const item of data.items) next.add(item.id)
+        for (const item of data.items) {
+          next.add(item.id)
+          nextMeta.set(item.id, { id: item.id, title: item.title, synced: Boolean(item.synced) })
+        }
       }
       selected.value = next
+      selectedMeta.value = nextMeta
     }
 
     function clearSelection() {
       selected.value = new Set()
+      selectedMeta.value = new Map()
     }
 
     function onThumbError(id) {
@@ -170,6 +288,123 @@ export default {
       if (lightboxIndex.value < 0) return
       const next = lightboxIndex.value + delta
       if (next >= 0 && next < data.items.length) lightboxIndex.value = next
+    }
+
+    function openDeleteDialog(mode, targetItems) {
+      if (!targetItems || targetItems.length === 0 || busy.value) return
+      const syncedCount = targetItems.filter((it) => it.synced).length
+      deleteDialog.mode = mode
+      deleteDialog.items = targetItems
+      deleteDialog.syncedCount = syncedCount
+      deleteDialog.deleteCamera = syncedCount === 0
+      deleteDialog.deleteNas = syncedCount > 0
+      deleteDialog.submitting = false
+      deleteDialog.error = ''
+      deleteDialog.open = true
+    }
+
+    function openDeleteSelected() {
+      if (selected.value.size === 0) return
+      const currentById = new Map(data.items.map((it) => [it.id, it]))
+      const list = []
+      for (const id of selected.value) {
+        const cur = currentById.get(id)
+        if (cur) {
+          list.push({ id: cur.id, title: cur.title, synced: Boolean(cur.synced) })
+        } else {
+          const meta = selectedMeta.value.get(id)
+          list.push({ id, title: meta ? meta.title : id, synced: Boolean(meta && meta.synced) })
+        }
+      }
+      openDeleteDialog('selected', list)
+    }
+
+    function openDeleteSingle(item) {
+      if (!item) return
+      openDeleteDialog('single', [{ id: item.id, title: item.title, synced: Boolean(item.synced) }])
+    }
+
+    function closeDeleteDialog() {
+      if (deleteDialog.submitting) return
+      deleteDialog.open = false
+      deleteDialog.error = ''
+    }
+
+    async function confirmDelete() {
+      if (!canConfirmDelete.value || !props.deletePhotos) return
+      const delCam = deleteDialog.deleteCamera
+      const delNas = deleteDialog.syncedCount > 0 && deleteDialog.deleteNas
+      const target = delCam && delNas ? 'both' : delCam ? 'camera' : 'nas'
+      const itemIds = deleteDialog.items.map((it) => it.id)
+
+      deleteDialog.submitting = true
+      deleteDialog.error = ''
+      try {
+        const res = await props.deletePhotos({ itemIds, target })
+        const results = Array.isArray(res.results) ? res.results : []
+        const cameraDeletedIds = new Set(results.filter((r) => r.cameraDeleted).map((r) => r.id))
+        const nasDeletedIds = new Set(results.filter((r) => r.nasDeleted).map((r) => r.id))
+
+        if (res.failed > 0 && cameraDeletedIds.size === 0 && nasDeletedIds.size === 0) {
+          deleteDialog.error = res.message || '删除照片失败，请重试。'
+          return
+        }
+
+        // Update synced flags for NAS-deleted items that remain on the camera.
+        if (nasDeletedIds.size > 0) {
+          const nextMeta = new Map(selectedMeta.value)
+          const nextBroken = new Set(brokenThumbs.value)
+          for (const item of data.items) {
+            if (nasDeletedIds.has(item.id)) {
+              item.synced = false
+              nextBroken.delete(item.id)
+            }
+          }
+          for (const id of nasDeletedIds) {
+            if (nextMeta.has(id)) {
+              const prev = nextMeta.get(id)
+              nextMeta.set(id, { ...prev, synced: false })
+            }
+          }
+          selectedMeta.value = nextMeta
+          brokenThumbs.value = nextBroken
+        }
+
+        const wasLightboxOpen = lightboxIndex.value >= 0
+        const prevLightboxIdx = lightboxIndex.value
+
+        // Remove camera-deleted items from selection and refresh current page from camera.
+        if (cameraDeletedIds.size > 0) {
+          const nextSelected = new Set(selected.value)
+          const nextMeta = new Map(selectedMeta.value)
+          for (const id of cameraDeletedIds) {
+            nextSelected.delete(id)
+            nextMeta.delete(id)
+          }
+          selected.value = nextSelected
+          selectedMeta.value = nextMeta
+
+          const remainingOnPage = data.items.filter((it) => !cameraDeletedIds.has(it.id)).length
+          let nextStart = data.start
+          if (remainingOnPage === 0 && data.start > 0) {
+            nextStart = Math.max(0, data.start - pageSize)
+          }
+          deleteDialog.open = false
+          showNotice(res.failed > 0 ? 'warn' : 'ok', res.message || '照片已删除。')
+          await fetchPage(data.objectId, nextStart, false, {
+            preserveLightboxIndex: wasLightboxOpen ? prevLightboxIdx : -1,
+            keepScroll: true,
+          })
+          return
+        }
+
+        deleteDialog.open = false
+        showNotice(res.failed > 0 ? 'warn' : 'ok', res.message || '照片已删除。')
+      } catch (err) {
+        deleteDialog.error = (err && err.message) || '删除照片失败，请稍后重试。'
+      } finally {
+        deleteDialog.submitting = false
+      }
     }
 
     function syncSelected() {
@@ -202,6 +437,13 @@ export default {
     }
 
     function onKey(event) {
+      if (deleteDialog.open) {
+        if (event.key === 'Escape') {
+          event.stopPropagation()
+          closeDeleteDialog()
+        }
+        return
+      }
       if (lightboxIndex.value < 0) return
       if (event.key === 'Escape') {
         event.stopPropagation()
@@ -228,13 +470,20 @@ export default {
 
     onBeforeUnmount(() => {
       window.removeEventListener('keydown', onKey)
+      if (noticeTimer) {
+        clearTimeout(noticeTimer)
+        noticeTimer = 0
+      }
     })
 
     return {
       loading, errorMsg, order, jumpInput, stageEl, data, breadcrumbs, selected, brokenThumbs, lightboxIndex,
-      busy, selectedCount, allPageSelected, pageIndex, totalPages, pageTokens, activeItem,
-      fetchPage, toggleOrder, goToPage, jumpToInput, openFolder, jumpBreadcrumb, toggleSelect, toggleSelectPage, clearSelection,
+      actionNotice, deleteDialog,
+      busy, selectedCount, selectedSyncedCount, allPageSelected, pageIndex, totalPages, pageTokens, activeItem,
+      canConfirmDelete, deleteConfirmLabel, deleteWarningText,
+      photoThumbUrl, fetchPage, toggleOrder, goToPage, jumpToInput, openFolder, jumpBreadcrumb, toggleSelect, toggleSelectPage, clearSelection,
       onThumbError, openLightbox, closeLightbox, stepLightbox,
+      openDeleteSelected, openDeleteSingle, closeDeleteDialog, confirmDelete, clearNotice,
       syncSelected, syncSingle, syncIncremental, syncFull, prevPage, nextPage,
       formatBytes, formatPhotoDate,
     }
@@ -271,11 +520,23 @@ export default {
     </div>
   </header>
 
+  <div class="gallery-notice" v-if="actionNotice.text" :class="'tone-' + (actionNotice.tone || 'ok')" role="status">
+    <UiIcon :name="actionNotice.tone === 'warn' ? 'alert' : 'check'"/>
+    <span>{{ actionNotice.text }}</span>
+    <button class="notice-close" aria-label="关闭提示" @click="clearNotice"><UiIcon name="close"/></button>
+  </div>
+
   <div class="gallery-selection-bar" v-if="pairing.paired && selectedCount">
-    <span>已选中 <strong>{{ selectedCount }}</strong> 张照片</span>
+    <span>
+      已选中 <strong>{{ selectedCount }}</strong> 张照片
+      <template v-if="selectedSyncedCount"> · 其中 <strong>{{ selectedSyncedCount }}</strong> 张已同步</template>
+    </span>
     <div class="gallery-selection-actions">
       <button class="primary mini-btn" :disabled="busy" @click="syncSelected">
         <UiIcon name="play"/>同步选中 ({{ selectedCount }})
+      </button>
+      <button class="on-dark danger-ghost mini-btn" :disabled="busy || loading" @click="openDeleteSelected">
+        <UiIcon name="trash"/>删除
       </button>
       <button class="on-dark ghost mini-btn" @click="clearSelection">清空</button>
     </div>
@@ -335,7 +596,7 @@ export default {
           <div class="photo-thumb" @click="openLightbox(idx)">
             <img
               v-if="item.hasThumb && !brokenThumbs.has(item.id)"
-              :src="thumbUrl(item.id, 'thumb')"
+              :src="photoThumbUrl(item, 'thumb')"
               :alt="item.title"
               loading="lazy"
               decoding="async"
@@ -350,7 +611,7 @@ export default {
               class="photo-check"
               :class="{checked: selected.has(item.id)}"
               :aria-label="selected.has(item.id) ? '取消选中' : '选中照片'"
-              @click.stop="toggleSelect(item.id)"
+              @click.stop="toggleSelect(item)"
             >
               <UiIcon v-if="selected.has(item.id)" name="check"/>
             </button>
@@ -361,7 +622,7 @@ export default {
             </div>
           </div>
 
-          <div class="photo-meta" @click="toggleSelect(item.id)">
+          <div class="photo-meta" @click="toggleSelect(item)">
             <strong :title="item.title">{{ item.title }}</strong>
             <div class="photo-sub">
               <span>{{ formatPhotoDate(item.date) }}</span>
@@ -420,11 +681,14 @@ export default {
         </div>
         <div class="lightbox-actions">
           <span v-if="activeItem.synced" class="badge-pill synced">已同步</span>
-          <button class="ghost mini-btn desktop-only" @click="toggleSelect(activeItem.id)">
+          <button class="ghost mini-btn desktop-only" @click="toggleSelect(activeItem)">
             <UiIcon name="check"/>{{ selected.has(activeItem.id) ? '已选中' : '选中' }}
           </button>
           <button class="primary mini-btn desktop-only" :disabled="busy" @click="syncSingle(activeItem)">
             <UiIcon name="play"/>同步这张
+          </button>
+          <button class="ghost danger mini-btn desktop-only" :disabled="busy || loading" @click="openDeleteSingle(activeItem)">
+            <UiIcon name="trash"/>删除
           </button>
           <button class="ghost icon" aria-label="关闭预览" @click="closeLightbox"><UiIcon name="close"/></button>
         </div>
@@ -433,7 +697,7 @@ export default {
         <button class="lightbox-nav prev" :disabled="lightboxIndex <= 0" aria-label="上一张" @click="stepLightbox(-1)">‹</button>
         <img
           v-if="activeItem.hasPreview"
-          :src="thumbUrl(activeItem.id, 'preview')"
+          :src="photoThumbUrl(activeItem, 'preview')"
           :alt="activeItem.title"
         />
         <div v-else class="photo-placeholder large">
@@ -442,14 +706,91 @@ export default {
         <button class="lightbox-nav next" :disabled="lightboxIndex >= data.items.length - 1" aria-label="下一张" @click="stepLightbox(1)">›</button>
       </div>
       <footer class="lightbox-mobile-bar">
-        <button class="ghost" :disabled="lightboxIndex <= 0" @click="stepLightbox(-1)">‹ 上一张</button>
-        <button class="ghost" @click="toggleSelect(activeItem.id)">
+        <button class="ghost nav-only" :disabled="lightboxIndex <= 0" aria-label="上一张" @click="stepLightbox(-1)">‹</button>
+        <button class="ghost" @click="toggleSelect(activeItem)">
           <UiIcon name="check"/>{{ selected.has(activeItem.id) ? '已选' : '选中' }}
         </button>
         <button class="primary" :disabled="busy" @click="syncSingle(activeItem)">
           <UiIcon name="play"/>同步
         </button>
-        <button class="ghost" :disabled="lightboxIndex >= data.items.length - 1" @click="stepLightbox(1)">下一张 ›</button>
+        <button class="ghost danger" :disabled="busy || loading" @click="openDeleteSingle(activeItem)">
+          <UiIcon name="trash"/>删除
+        </button>
+        <button class="ghost nav-only" :disabled="lightboxIndex >= data.items.length - 1" aria-label="下一张" @click="stepLightbox(1)">›</button>
+      </footer>
+    </div>
+  </div>
+
+  <div class="overlay delete-overlay" v-if="deleteDialog.open" @click.self="closeDeleteDialog">
+    <div class="modal delete-modal" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title">
+      <div class="modal-handle" aria-hidden="true"></div>
+      <header class="modal-head">
+        <div>
+          <span class="kicker">DELETE CONFIRMATION</span>
+          <h3 id="delete-modal-title">确认删除照片</h3>
+        </div>
+        <button class="ghost icon" aria-label="关闭" :disabled="deleteDialog.submitting" @click="closeDeleteDialog">
+          <UiIcon name="close"/>
+        </button>
+      </header>
+
+      <div class="modal-body">
+        <p class="delete-summary" v-if="deleteDialog.items.length === 1">
+          目标照片：<strong>{{ deleteDialog.items[0].title }}</strong>
+          <span v-if="deleteDialog.syncedCount > 0" class="badge-pill synced">已同步</span>
+          <span v-else class="badge-pill unsynced">未同步</span>
+        </p>
+        <p class="delete-summary" v-else>
+          已选中 <strong>{{ deleteDialog.items.length }}</strong> 张照片
+          <template v-if="deleteDialog.syncedCount > 0">（其中 <strong>{{ deleteDialog.syncedCount }}</strong> 张已同步到 NAS）</template>
+          <template v-else>（均尚未同步到 NAS）</template>
+        </p>
+
+        <div class="delete-options" role="group" aria-label="选择删除位置">
+          <label class="delete-option" :class="{checked: deleteDialog.deleteCamera, disabled: deleteDialog.submitting}">
+            <input type="checkbox" v-model="deleteDialog.deleteCamera" :disabled="deleteDialog.submitting"/>
+            <span class="delete-opt-check" aria-hidden="true"><UiIcon v-if="deleteDialog.deleteCamera" name="check"/></span>
+            <span class="delete-opt-ico camera"><UiIcon name="camera"/></span>
+            <span class="delete-opt-copy">
+              <strong>删除相机照片</strong>
+              <small v-if="deleteDialog.items.length === 1">从相机 SD 卡永久删除该原图，删除后不可恢复。</small>
+              <small v-else>从相机 SD 卡永久删除所选 {{ deleteDialog.items.length }} 张照片，删除后不可恢复。</small>
+            </span>
+          </label>
+
+          <label
+            v-if="deleteDialog.syncedCount > 0"
+            class="delete-option"
+            :class="{checked: deleteDialog.deleteNas, disabled: deleteDialog.submitting}"
+          >
+            <input type="checkbox" v-model="deleteDialog.deleteNas" :disabled="deleteDialog.submitting"/>
+            <span class="delete-opt-check" aria-hidden="true"><UiIcon v-if="deleteDialog.deleteNas" name="check"/></span>
+            <span class="delete-opt-ico nas"><UiIcon name="folder"/></span>
+            <span class="delete-opt-copy">
+              <strong>删除 NAS 照片</strong>
+              <small v-if="deleteDialog.items.length === 1">删除 NAS 目录中已同步的文件（含同名 JPG / RAW），保留相机原图。</small>
+              <small v-else-if="deleteDialog.syncedCount === deleteDialog.items.length">删除 NAS 目录中已同步的 {{ deleteDialog.syncedCount }} 张照片文件（含同名 JPG / RAW），保留相机原图。</small>
+              <small v-else>删除 NAS 目录中已同步的 {{ deleteDialog.syncedCount }} 张照片文件（其余 {{ deleteDialog.items.length - deleteDialog.syncedCount }} 张未同步将自动跳过），保留相机原图。</small>
+            </span>
+          </label>
+        </div>
+
+        <p :class="deleteDialog.deleteCamera ? 'modal-error' : 'modal-warn'">
+          <UiIcon name="alert"/>
+          <span>{{ deleteWarningText }}</span>
+        </p>
+
+        <p class="modal-error" v-if="deleteDialog.error">{{ deleteDialog.error }}</p>
+      </div>
+
+      <footer class="modal-foot">
+        <span class="kbd-hint desktop-only"><kbd>Esc</kbd> 取消</span>
+        <div>
+          <button class="ghost" :disabled="deleteDialog.submitting" @click="closeDeleteDialog">取消</button>
+          <button class="primary danger" :disabled="!canConfirmDelete" @click="confirmDelete">
+            <UiIcon name="trash"/>{{ deleteConfirmLabel }}
+          </button>
+        </div>
       </footer>
     </div>
   </div>

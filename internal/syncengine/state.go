@@ -112,6 +112,31 @@ func (s *Store) Put(record ItemRecord) error {
 	return nil
 }
 
+func (s *Store) Delete(keys ...string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	removed := make(map[string]ItemRecord)
+	for _, key := range keys {
+		if prev, exists := s.items[key]; exists {
+			removed[key] = prev
+			delete(s.items, key)
+		}
+	}
+	if len(removed) == 0 {
+		return nil
+	}
+	if err := s.saveLocked(); err != nil {
+		for key, prev := range removed {
+			s.items[key] = prev
+		}
+		return err
+	}
+	return nil
+}
+
 func (s *Store) saveLocked() error {
 	payload, err := json.MarshalIndent(stateFile{Version: 1, Items: s.items}, "", "  ")
 	if err != nil {

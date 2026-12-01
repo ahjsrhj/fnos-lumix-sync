@@ -302,10 +302,352 @@ func TestLoadSyncedLookupReflectsActualLocalFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	lookup := loadSyncedLookup(configPath, "cam-1", targetDir)
-	if !lookup[syncedKey("MANUAL.JPG", 5)] {
-		t.Fatal("expected manually placed local file to be marked synced")
+	if lookup[syncedKey("MANUAL.JPG", 5)] != filepath.Join(targetDir, "MANUAL.JPG") {
+		t.Fatalf("expected manually placed local file path, got %q", lookup[syncedKey("MANUAL.JPG", 5)])
 	}
-	if lookup[syncedKey("DELETED.JPG", 5)] {
-		t.Fatal("expected deleted file not to be marked synced")
+	if lookup[syncedKey("DELETED.JPG", 5)] != "" {
+		t.Fatalf("expected deleted file not to be marked synced, got %q", lookup[syncedKey("DELETED.JPG", 5)])
+	}
+}
+
+func makeTestJPEGWithExifOrientation(t *testing.T, w, h, orientation int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, color.RGBA{R: uint8(x % 256), G: uint8(y % 256), B: 120, A: 255})
+		}
+	}
+	var raw bytes.Buffer
+	if err := jpeg.Encode(&raw, img, &jpeg.Options{Quality: 90}); err != nil {
+		t.Fatal(err)
+	}
+	src := raw.Bytes()
+	if orientation <= 1 {
+		return src
+	}
+	// Inject minimal APP1 Exif segment with TIFF little-endian IFD0 Orientation tag right after SOI (FF D8).
+	exif := []byte{
+		'E', 'x', 'i', 'f', 0, 0,
+		'I', 'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+		0x01, 0x00, // 1 entry
+		0x12, 0x01, // tag 0x0112 (Orientation)
+		0x03, 0x00, // type SHORT
+		0x01, 0x00, 0x00, 0x00, // count 1
+		byte(orientation), 0x00, 0x00, 0x00, // value
+		0x00, 0x00, 0x00, 0x00, // next IFD
+	}
+	segLen := len(exif) + 2
+	var out bytes.Buffer
+	out.Write(src[:2])
+	out.Write([]byte{0xFF, 0xE1, byte(segLen >> 8), byte(segLen & 0xFF)})
+	out.Write(exif)
+	out.Write(src[2:])
+	return out.Bytes()
+}
+
+func makeSyntheticRW2(jpegBytes []byte) []byte {
+	// Little-endian Panasonic RW2 header ("II", magic 0x0055, IFD0 at offset 8)
+	// with 1 entry: tag 0x002E (JpgFromRaw) pointing right after the IFD.
+	const jpgOffset = 8 + 2 + 12 + 4 // 26
+	out := make([]byte, jpgOffset+len(jpegBytes))
+	out[0], out[1] = 'I', 'I'
+	out[2], out[3] = 0x55, 0x00
+	out[4] = 8 // IFD0 offset
+	out[8] = 1 // 1 entry
+	// Entry at offset 10: tag=0x002E, type=7 (UNDEFINED), count=len(jpegBytes), offset=jpgOffset
+	out[10], out[11] = 0x2E, 0x00
+	out[12], out[13] = 0x07, 0x00
+	n := uint32(len(jpegBytes))
+	out[14], out[15], out[16], out[17] = byte(n), byte(n>>8), byte(n>>16), byte(n>>24)
+	out[18] = jpgOffset
+	copy(out[jpgOffset:], jpegBytes)
+	return out
+}
+
+func TestGallerySyncedReadsThumbAndPreviewFromNAS(t *testing.T) {
+	root := t.TempDir()
+	targetDir := filepath.Join(root, "photos")
+	if err := os.MkdirAll(targetDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	nasJPEG := makeTestJPEGWithExifOrientation(t, 1200, 800, 6)
+	nasPath := filepath.Join(targetDir, "P1000100.JPG")
+	if err := os.WriteFile(nasPath, nasJPEG, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rawPreview := makeTestJPEGWithExifOrientation(t, 320, 200, 1)
+	nasRW2 := makeSyntheticRW2(rawPreview)
+	if err := os.WriteFile(filepath.Join(targetDir, "P1000101.RW2"), nasRW2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var baseURL string
+	cameraMediaHits := 0
+	cameraServer := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/cam.cgi":
+			q := request.URL.Query()
+			switch q.Get("mode") {
+			case "camcmd":
+				fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+			case "get_content_info":
+				fmt.Fprint(response, "<camrply><result>ok</result><total_content_number>2</total_content_number><current_position>0</current_position></camrply>")
+			}
+		case "/Server0/CDS_control":
+			didl := fmt.Sprintf(`<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/"><item id="item-jpg"><dc:title>P1000100</dc:title><res protocolInfo="http-get:*:image/jpeg:PANASONIC.COM_PN=CAM_TN">%s/cam-thumb-1.jpg</res><res protocolInfo="http-get:*:image/jpeg:PANASONIC.COM_PN=CAM_LRGTN">%s/cam-preview-1.jpg</res><res protocolInfo="http-get:*:image/jpeg:PANASONIC.COM_PN=CAM_ORG;OriginalFileName='P1000100.JPG'" size="%d">%s/org1.jpg</res></item><item id="item-raw"><dc:title>P1000101</dc:title><res protocolInfo="http-get:*:image/jpeg:PANASONIC.COM_PN=CAM_TN">%s/cam-thumb-2.jpg</res><res protocolInfo="http-get:*:application/octet-stream:PANASONIC.COM_PN=CAM_RAW;OriginalFileName='P1000101.RW2'" size="%d">%s/org2.rw2</res></item></DIDL-Lite>`,
+				baseURL, baseURL, len(nasJPEG), baseURL, baseURL, len(nasRW2), baseURL)
+			var escaped strings.Builder
+			_ = xml.EscapeText(&escaped, []byte(didl))
+			fmt.Fprintf(response, `<Envelope><Body><BrowseResponse><Result>%s</Result><NumberReturned>2</NumberReturned><TotalMatches>2</TotalMatches></BrowseResponse></Body></Envelope>`, escaped.String())
+		default:
+			cameraMediaHits++
+			http.Error(response, "camera media should not be requested for synced photos", http.StatusInternalServerError)
+		}
+	}))
+	defer cameraServer.Close()
+	baseURL = cameraServer.URL
+
+	host, portText, _ := net.SplitHostPort(cameraServer.Listener.Addr().String())
+	port, _ := strconv.Atoi(portText)
+	runtime, err := NewRuntime("test", filepath.Join(root, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.config.TargetDirectory = targetDir
+	runtime.camera = &cameraSession{
+		device: lumixsync.Device{Address: host, ControlPort: port, DLNAPort: port, UDN: "cam-nas"},
+		token:  "sess",
+	}
+	handler := HandlerWithRuntime("test", runtime)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/gallery?start=0&limit=24&order=asc", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("gallery status %d: %s", rec.Code, rec.Body.String())
+	}
+	var payload GalleryResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Items) != 2 || !payload.Items[0].Synced || !payload.Items[1].Synced {
+		t.Fatalf("expected both items synced, got %+v", payload.Items)
+	}
+
+	// Synced JPG thumbnail: read from NAS, downscaled <= 512, rotated by EXIF orientation=6 -> portrait (341x512).
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/gallery/thumb?id=item-jpg&size=thumb", nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Lumix-Source") != "nas" {
+		t.Fatalf("expected NAS thumb, got status=%d source=%q", rec.Code, rec.Header().Get("X-Lumix-Source"))
+	}
+	thumbImg, err := jpeg.Decode(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("decode NAS thumb: %v", err)
+	}
+	if thumbImg.Bounds().Dx() >= thumbImg.Bounds().Dy() || thumbImg.Bounds().Dy() != nasThumbMaxDimension {
+		t.Fatalf("expected oriented portrait thumb height=%d, got %dx%d", nasThumbMaxDimension, thumbImg.Bounds().Dx(), thumbImg.Bounds().Dy())
+	}
+
+	// Synced JPG preview: read exact full file from NAS.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/gallery/thumb?id=item-jpg&size=preview", nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Lumix-Source") != "nas" || !bytes.Equal(rec.Body.Bytes(), nasJPEG) {
+		t.Fatalf("expected exact NAS preview JPEG, got status=%d source=%q len=%d", rec.Code, rec.Header().Get("X-Lumix-Source"), rec.Body.Len())
+	}
+
+	// Synced RAW-only photo: extracts embedded JPEG from RW2 on NAS.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/gallery/thumb?id=item-raw&size=preview", nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Lumix-Source") != "nas" || !bytes.Equal(rec.Body.Bytes(), rawPreview) {
+		t.Fatalf("expected NAS RW2 preview, got status=%d source=%q len=%d", rec.Code, rec.Header().Get("X-Lumix-Source"), rec.Body.Len())
+	}
+
+	if cameraMediaHits != 0 {
+		t.Fatalf("expected 0 camera media requests for synced photos, got %d", cameraMediaHits)
+	}
+}
+
+func TestGalleryDeleteNASCameraAndBoth(t *testing.T) {
+	root := t.TempDir()
+	configPath := filepath.Join(root, "config.json")
+	targetDir := filepath.Join(root, "photos")
+	if err := os.MkdirAll(targetDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	jpg1 := makeTestJPEGWithExifOrientation(t, 64, 48, 1)
+	raw1 := []byte("RAW-DATA-ITEM-1")
+	jpg3 := makeTestJPEGWithExifOrientation(t, 64, 48, 1)
+	if err := os.WriteFile(filepath.Join(targetDir, "P1.JPG"), jpg1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetDir, "P1.RW2"), raw1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetDir, "P3.JPG"), jpg3, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := syncengine.OpenStore(filepath.Join(root, "sync-state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range []syncengine.ItemRecord{
+		{Key: "k-p1-jpg", CameraID: "cam-del", OriginalFileName: "P1.JPG", Size: int64(len(jpg1)), TargetPath: filepath.Join(targetDir, "P1.JPG"), Status: syncengine.StatusCompleted},
+		{Key: "k-p1-raw", CameraID: "cam-del", OriginalFileName: "P1.RW2", Size: int64(len(raw1)), TargetPath: filepath.Join(targetDir, "P1.RW2"), Status: syncengine.StatusCompleted},
+		{Key: "k-p3-jpg", CameraID: "cam-del", OriginalFileName: "P3.JPG", Size: int64(len(jpg3)), TargetPath: filepath.Join(targetDir, "P3.JPG"), Status: syncengine.StatusCompleted},
+	} {
+		if err := store.Put(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var baseURL string
+	destroyed := make(map[string]int)
+	restrictedID := "item-locked"
+	cameraServer := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/cam.cgi":
+			q := request.URL.Query()
+			switch q.Get("mode") {
+			case "camcmd":
+				fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+			case "get_content_info":
+				fmt.Fprint(response, "<camrply><result>ok</result><total_content_number>4</total_content_number><current_position>0</current_position></camrply>")
+			}
+		case "/Server0/CDS_control":
+			bodyBytes, _ := io.ReadAll(request.Body)
+			body := string(bodyBytes)
+			if strings.Contains(request.Header.Get("SOAPAction"), "DestroyObject") {
+				open := "<ObjectID>"
+				closeTag := "</ObjectID>"
+				i := strings.Index(body, open)
+				j := strings.Index(body, closeTag)
+				objID := ""
+				if i >= 0 && j > i {
+					objID = body[i+len(open) : j]
+				}
+				if objID == restrictedID {
+					response.WriteHeader(http.StatusInternalServerError)
+					fmt.Fprint(response, `<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>711</errorCode><errorDescription>Restricted object</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>`)
+					return
+				}
+				destroyed[objID]++
+				fmt.Fprint(response, `<s:Envelope><s:Body><u:DestroyObjectResponse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1"/></s:Body></s:Envelope>`)
+				return
+			}
+			didl := fmt.Sprintf(`<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/">`+
+				`<item id="item-1"><dc:title>P1</dc:title><res protocolInfo="http-get:*:image/jpeg:PANASONIC.COM_PN=CAM_TN">%s/cam-t1.jpg</res><res protocolInfo="http-get:*:image/jpeg:PANASONIC.COM_PN=CAM_ORG;OriginalFileName='P1.JPG'" size="%d">%s/p1.jpg</res><res protocolInfo="http-get:*:application/octet-stream:PANASONIC.COM_PN=CAM_RAW;OriginalFileName='P1.RW2'" size="%d">%s/p1.rw2</res></item>`+
+				`<item id="item-2"><dc:title>P2</dc:title><res protocolInfo="http-get:*:image/jpeg:PANASONIC.COM_PN=CAM_TN">%s/cam-t2.jpg</res><res protocolInfo="http-get:*:image/jpeg:PANASONIC.COM_PN=CAM_ORG;OriginalFileName='P2.JPG'" size="999">%s/p2.jpg</res></item>`+
+				`<item id="item-3"><dc:title>P3</dc:title><res protocolInfo="http-get:*:image/jpeg:PANASONIC.COM_PN=CAM_TN">%s/cam-t3.jpg</res><res protocolInfo="http-get:*:image/jpeg:PANASONIC.COM_PN=CAM_ORG;OriginalFileName='P3.JPG'" size="%d">%s/p3.jpg</res></item>`+
+				`<item id="item-locked"><dc:title>LOCKED</dc:title><res protocolInfo="http-get:*:image/jpeg:PANASONIC.COM_PN=CAM_ORG;OriginalFileName='LOCKED.JPG'" size="555">%s/locked.jpg</res></item>`+
+				`</DIDL-Lite>`,
+				baseURL, len(jpg1), baseURL, len(raw1), baseURL,
+				baseURL, baseURL,
+				baseURL, len(jpg3), baseURL,
+				baseURL)
+			var escaped strings.Builder
+			_ = xml.EscapeText(&escaped, []byte(didl))
+			fmt.Fprintf(response, `<Envelope><Body><BrowseResponse><Result>%s</Result><NumberReturned>4</NumberReturned><TotalMatches>4</TotalMatches></BrowseResponse></Body></Envelope>`, escaped.String())
+		case "/cam-t1.jpg":
+			response.Header().Set("Content-Type", "image/jpeg")
+			fmt.Fprint(response, "CAM-FALLBACK-THUMB")
+		default:
+			http.NotFound(response, request)
+		}
+	}))
+	defer cameraServer.Close()
+	baseURL = cameraServer.URL
+
+	host, portText, _ := net.SplitHostPort(cameraServer.Listener.Addr().String())
+	port, _ := strconv.Atoi(portText)
+	runtime, err := NewRuntime("test", configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.config.TargetDirectory = targetDir
+	runtime.camera = &cameraSession{
+		device: lumixsync.Device{Address: host, ControlPort: port, DLNAPort: port, UDN: "cam-del"},
+		token:  "sess",
+	}
+	handler := HandlerWithRuntime("test", runtime)
+
+	// Browse first to populate gallery cache.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/gallery?start=0&limit=24&order=asc", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("browse failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// CSRF protection: missing X-Requested-With -> 403.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/gallery/delete", bytes.NewBufferString(`{"itemIds":["item-1"],"target":"nas"}`)))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF header, got %d", rec.Code)
+	}
+
+	postDelete := func(body string) (int, GalleryDeleteResponse) {
+		req := httptest.NewRequest(http.MethodPost, "/api/gallery/delete", bytes.NewBufferString(body))
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var out GalleryDeleteResponse
+		if rec.Code == http.StatusOK {
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+				t.Fatalf("decode delete response: %v", err)
+			}
+		}
+		return rec.Code, out
+	}
+
+	// 1. Delete NAS only on [item-1 (synced JPG+RAW), item-2 (unsynced)].
+	code, res := postDelete(`{"itemIds":["item-1","item-2"],"target":"nas"}`)
+	if code != http.StatusOK || res.NASDeleted != 1 || res.NASFiles != 2 || res.Skipped != 1 || res.CameraDeleted != 0 || res.Failed != 0 {
+		t.Fatalf("unexpected NAS delete result: code=%d %+v", code, res)
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, "P1.JPG")); !os.IsNotExist(err) {
+		t.Fatal("expected P1.JPG removed from NAS")
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, "P1.RW2")); !os.IsNotExist(err) {
+		t.Fatal("expected P1.RW2 removed from NAS")
+	}
+	if destroyed["item-1"] != 0 {
+		t.Fatal("expected camera photo not deleted for target=nas")
+	}
+	reloadedStore, err := syncengine.OpenStore(filepath.Join(root, "sync-state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reloadedStore.Get("k-p1-jpg"); ok {
+		t.Fatal("expected k-p1-jpg removed from sync-state.json")
+	}
+	if _, ok := reloadedStore.Get("k-p1-raw"); ok {
+		t.Fatal("expected k-p1-raw removed from sync-state.json")
+	}
+	// After deleting NAS file, thumb request for item-1 should fall back to camera!
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/gallery/thumb?id=item-1&size=thumb", nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Lumix-Source") != "camera" || rec.Body.String() != "CAM-FALLBACK-THUMB" {
+		t.Fatalf("expected camera fallback after NAS delete, got %d src=%q body=%q", rec.Code, rec.Header().Get("X-Lumix-Source"), rec.Body.String())
+	}
+
+	// 2. Delete camera only on item-2.
+	code, res = postDelete(`{"itemIds":["item-2"],"target":"camera"}`)
+	if code != http.StatusOK || res.CameraDeleted != 1 || res.NASDeleted != 0 || res.Failed != 0 || destroyed["item-2"] != 1 {
+		t.Fatalf("unexpected camera delete result: code=%d %+v destroyed=%v", code, res, destroyed)
+	}
+
+	// 3. Delete both camera and NAS on item-3.
+	code, res = postDelete(`{"itemIds":["item-3"],"target":"both"}`)
+	if code != http.StatusOK || res.CameraDeleted != 1 || res.NASDeleted != 1 || res.Failed != 0 || destroyed["item-3"] != 1 {
+		t.Fatalf("unexpected both delete result: code=%d %+v destroyed=%v", code, res, destroyed)
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, "P3.JPG")); !os.IsNotExist(err) {
+		t.Fatal("expected P3.JPG removed from NAS")
+	}
+
+	// 4. Restricted camera object reports friendly error.
+	code, res = postDelete(`{"itemIds":["item-locked"],"target":"camera"}`)
+	if code != http.StatusOK || res.Failed != 1 || res.CameraDeleted != 0 || !strings.Contains(res.Message, "写保护") {
+		t.Fatalf("expected friendly restricted error, got code=%d %+v", code, res)
 	}
 }

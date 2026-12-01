@@ -448,3 +448,33 @@ func TestIncrementalSyncDownloadsAllWhenLocalEmpty(t *testing.T) {
 		t.Fatalf("unexpected initial incremental progress: %+v %v", progress, err)
 	}
 }
+
+func TestStoreDeletePersistsRemoval(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sync.json")
+	store, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ItemRecord{Key: "k1", CameraID: "cam", OriginalFileName: "A.JPG", Size: 10, Status: StatusCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ItemRecord{Key: "k2", CameraID: "cam", OriginalFileName: "B.JPG", Size: 20, Status: StatusCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete("k1", "nonexistent"); err != nil {
+		t.Fatalf("delete failed: %v", err)
+	}
+	if _, ok := store.Get("k1"); ok {
+		t.Fatal("expected k1 deleted")
+	}
+	if _, ok := store.Get("k2"); !ok {
+		t.Fatal("expected k2 retained")
+	}
+	reloaded, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.List()) != 1 {
+		t.Fatalf("expected 1 record after reload, got %d", len(reloaded.List()))
+	}
+}

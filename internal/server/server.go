@@ -90,6 +90,8 @@ func HandlerWithBasePath(version string, runtime *Runtime, defaultBasePath strin
 			handleGallery(response, request, runtime)
 		case "/api/gallery/thumb":
 			handleGalleryThumb(response, request, runtime)
+		case "/api/gallery/delete":
+			handleGalleryDelete(response, request, runtime)
 		case "/api/diagnostics":
 			if request.Method != http.MethodGet && request.Method != http.MethodHead {
 				methodNotAllowed(response, http.MethodGet, http.MethodHead)

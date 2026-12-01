@@ -31,7 +31,7 @@ case "${1:-}" in
     rm -f "$pidfile"
     if [ -S "$socket" ]; then
       if "$binary" -socket "$socket" -check >/dev/null 2>&1; then
-        report_error "检测到已有 LUMIX Sync 实例占用通信套接字（$socket），请停止旧进程后重试。"
+        report_error "检测到已有松下同步实例占用通信套接字（$socket），请停止旧进程后重试。"
         exit 1
       fi
       echo "Removing stale Unix socket left by previous process: $socket" >> "$logfile"
@@ -49,7 +49,7 @@ case "${1:-}" in
     for attempt in 1 2 3 4 5; do
       if ! running; then
         rm -f "$pidfile"
-        report_error "LUMIX Sync 服务启动后异常退出，请查看日志 $logfile。"
+        report_error "松下同步服务启动后异常退出，请查看日志 $logfile。"
         exit 1
       fi
       if "$binary" -socket "$socket" -check >> "$logfile" 2>&1; then exit 0; fi
@@ -57,13 +57,13 @@ case "${1:-}" in
     done
     if running; then kill "$pid"; fi
     rm -f "$pidfile"
-    report_error "LUMIX Sync 服务启动超时，健康检查未通过，请查看日志 $logfile。"
+    report_error "松下同步服务启动超时，健康检查未通过，请查看日志 $logfile。"
     exit 1
     ;;
   stop)
     if running; then
       kill "$pid" || {
-        report_error "无法向 LUMIX Sync 进程（PID $pid）发送停止信号。"
+        report_error "无法向松下同步进程（PID $pid）发送停止信号。"
         exit 1
       }
       for attempt in 1 2 3 4 5 6 7 8 9 10; do
@@ -71,7 +71,7 @@ case "${1:-}" in
         sleep 1
       done
       if running; then
-        report_error "LUMIX Sync 进程（PID $pid）在超时时间内未停止。"
+        report_error "松下同步进程（PID $pid）在超时时间内未停止。"
         exit 1
       fi
     fi

@@ -106,6 +106,7 @@ type Runtime struct {
 	thumbCacheBytes  int
 	thumbClient      *http.Client
 	thumbSem         chan struct{}
+	nasThumbSem      chan struct{}
 	fnos             *fnosOpenAPI
 }
 
@@ -127,6 +128,7 @@ func NewRuntime(version, configPath string) (*Runtime, error) {
 		runTask:         runCameraTask,
 		thumbClient:     &http.Client{Transport: thumbTransport, Timeout: 20 * time.Second},
 		thumbSem:        make(chan struct{}, 1),
+		nasThumbSem:     make(chan struct{}, 2),
 		fnos:            newFnosOpenAPI(""),
 	}
 	if configPath == "" {

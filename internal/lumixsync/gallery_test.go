@@ -73,3 +73,40 @@ func TestListChildrenAndRepeatedPages(t *testing.T) {
 		t.Fatal("accepted excessive total")
 	}
 }
+
+func TestDestroyObject(t *testing.T) {
+	var failCode int
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/Server0/CDS_control" ||
+			request.Header.Get("SOAPAction") != `"urn:schemas-upnp-org:service:ContentDirectory:1#DestroyObject"` ||
+			request.Header.Get("User-Agent") != "Panasonic MIL DLNA CP UPnP/1.0" {
+			t.Errorf("unexpected destroy request headers: path=%s soap=%s", request.URL.Path, request.Header.Get("SOAPAction"))
+		}
+		body, _ := io.ReadAll(request.Body)
+		if !strings.Contains(string(body), "<ObjectID>item&amp;1</ObjectID>") {
+			t.Errorf("object ID was not escaped: %s", string(body))
+		}
+		if failCode > 0 {
+			response.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprintf(response, `<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>%d</errorCode><errorDescription>Restricted object</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>`, failCode)
+			return
+		}
+		fmt.Fprint(response, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:DestroyObjectResponse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1"></u:DestroyObjectResponse></s:Body></s:Envelope>`)
+	}))
+	defer server.Close()
+	client, err := NewGalleryClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.DestroyObject(context.Background(), "item&1"); err != nil {
+		t.Fatalf("destroy failed: %v", err)
+	}
+	failCode = 711
+	err = client.DestroyObject(context.Background(), "item&1")
+	if err == nil || !strings.Contains(err.Error(), "UPnP 711") {
+		t.Fatalf("expected UPnP 711 error, got %v", err)
+	}
+	if err := client.DestroyObject(context.Background(), ""); err == nil {
+		t.Fatal("accepted empty object ID")
+	}
+}

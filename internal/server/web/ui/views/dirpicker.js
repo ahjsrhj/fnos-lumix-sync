@@ -208,7 +208,7 @@ export default {
         <div class="dirpicker-empty" v-if="!hasRoots && !loading">
           <span class="empty-icon"><UiIcon name="folder"/></span>
           <strong>尚未授权可访问目录</strong>
-          <p v-if="fsContext.inFnos">请先通过飞牛文件选择器授权保存目录，或在 fnOS「系统设置 → 应用 → LUMIX Sync → 文件夹授权」中添加可写目录后刷新。</p>
+          <p v-if="fsContext.inFnos">请先通过飞牛文件选择器授权保存目录，或在 fnOS「系统设置 → 应用 → 松下同步 → 文件夹授权」中添加可写目录后刷新。</p>
           <p v-else>当前没有可浏览的目录，请刷新重试。</p>
           <div class="dirpicker-empty-actions">
             <button v-if="canNativePick" class="primary mini-btn" @click="$emit('native-pick')"><UiIcon name="folder"/>打开飞牛文件选择器</button>

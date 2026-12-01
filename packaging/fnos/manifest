@@ -1,9 +1,9 @@
 appname=lumixsync
 version=0.1.0
-display_name=LUMIX Sync
-desc=松下 LUMIX 相机局域网无线照片同步工具，支持相机图库预览与增量备份到飞牛 NAS
-maintainer=LUMIX Sync
-distributor=LUMIX Sync
+display_name=松下同步
+desc=面向飞牛 NAS（fnOS）的松下 LUMIX 相机局域网无线照片同步工具。无需蓝牙或读卡器，在局域网内即可自动发现并配对松下相机，支持实时浏览相机图库缩略图与原图、按需勾选同步、增量同步与全量同步（支持 JPEG 及 JPEG + RAW），自动跳过已有文件不覆盖，并原生集成飞牛文件选择器、目录授权与明暗主题。使用步骤：1. 确保相机与飞牛 NAS 处于同一局域网，在相机菜单中开启「应用连接 / Wi-Fi 连接」；2. 在应用「相机连接」页点击「启动配对」，并在相机屏幕上确认；3. 在「设置」中选择并授权 NAS 保存目录及同步格式；4. 在「总览」或「相机照片」页开始同步。
+maintainer=松下同步
+distributor=松下同步
 source=thirdparty
 platform=x86
 os_min_version=1.1.3100

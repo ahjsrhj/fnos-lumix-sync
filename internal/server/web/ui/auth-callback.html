@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>目录授权回调 · LUMIX Sync</title>
+<title>目录授权回调 · 松下同步</title>
 <style>
   body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f3ede3;color:#161310;font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans SC",system-ui,sans-serif;padding:20px}
   .card{max-width:400px;width:100%;background:#fcf9f4;border:1px solid #e3d9ca;border-radius:16px;padding:24px;text-align:center;box-shadow:0 12px 28px rgba(22,19,16,.08)}
@@ -20,8 +20,8 @@
 <body>
 <div class="card">
   <h1 id="title">正在完成目录授权…</h1>
-  <p id="desc">完成后将自动关闭此窗口并返回 LUMIX Sync。</p>
-  <a id="back" href="./" style="display:none">返回 LUMIX Sync</a>
+  <p id="desc">完成后将自动关闭此窗口并返回松下同步。</p>
+  <a id="back" href="./" style="display:none">返回松下同步</a>
 </div>
 <script type="module">
 import { TrimApp } from '/ui/trim-web-app.js'
@@ -74,22 +74,22 @@ try {
 
     if (result.status === 'success') {
       titleEl.textContent = '目录选择已完成'
-      descEl.textContent = '您可以关闭此页面并返回 LUMIX Sync。'
+      descEl.textContent = '您可以关闭此页面并返回松下同步。'
     } else if (result.status === 'cancel') {
       titleEl.textContent = '已取消选择'
-      descEl.textContent = '您可以关闭此页面并返回 LUMIX Sync。'
+      descEl.textContent = '您可以关闭此页面并返回松下同步。'
     } else {
       titleEl.textContent = '目录授权未完成'
       descEl.textContent = result.error === 'access_denied'
         ? '当前账号权限不足，请联系管理员或在应用内重试。'
-        : '请返回 LUMIX Sync 刷新授权状态后重试。'
+        : '请返回松下同步刷新授权状态后重试。'
     }
     window.close()
     setTimeout(() => { backEl.style.display = 'inline-block' }, 400)
   }
 } catch (err) {
   titleEl.textContent = '解析回调失败'
-  descEl.textContent = '请返回 LUMIX Sync 并刷新授权目录。'
+  descEl.textContent = '请返回松下同步并刷新授权目录。'
   backEl.style.display = 'inline-block'
 }
 </script>
