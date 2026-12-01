@@ -7,10 +7,20 @@ const base = location.pathname
 
 export function useLumixApi() {
   const config = reactive({ cameraAddress: '', discoveryMethod: 'manual', targetDirectory: '', syncType: 'photos', concurrency: 1 })
+  const fsContext = reactive({ loaded: false, inFnos: false, openApiAvailable: false, appName: 'lumixsync', isAdmin: false, uid: 0, authorizedPaths: [], target: null })
   const pairing = reactive({ state: 'idle', message: '正在读取相机状态。', paired: false, connected: false, camera: '' })
   const task = reactive({ state: 'idle', discovered: 0, completed: 0, skipped: 0, failed: 0 })
   const health = reactive({ version: '', online: false })
   const error = reactive({ message: '' })
+  let preferredLang = ''
+
+  function setLanguage(lang) {
+    preferredLang = typeof lang === 'string' ? lang.trim() : ''
+  }
+
+  function currentLang() {
+    return preferredLang || (typeof navigator !== 'undefined' && navigator.language) || 'zh-CN'
+  }
 
   async function api(path, options) {
     const response = await fetch(base + path, { cache: 'no-store', ...options })
@@ -57,6 +67,46 @@ export function useLumixApi() {
     }
   }
 
+  async function loadFsContext(targetOverride) {
+    try {
+      const params = new URLSearchParams()
+      if (typeof targetOverride === 'string' && targetOverride.trim()) {
+        params.set('target', targetOverride.trim())
+      }
+      params.set('lang', currentLang())
+      const query = params.toString()
+      const data = await api('/api/fs/context' + (query ? `?${query}` : ''))
+      fsContext.loaded = true
+      fsContext.inFnos = Boolean(data.inFnos)
+      fsContext.openApiAvailable = Boolean(data.openApiAvailable)
+      fsContext.appName = data.appName || 'lumixsync'
+      fsContext.isAdmin = Boolean(data.isAdmin)
+      fsContext.uid = Number(data.uid || 0)
+      fsContext.authorizedPaths = Array.isArray(data.authorizedPaths) ? data.authorizedPaths : []
+      fsContext.target = data.target || null
+      return data
+    } catch (err) {
+      return null
+    }
+  }
+
+  async function listFsDir(path) {
+    const params = new URLSearchParams({ path: String(path || ''), lang: currentLang() })
+    return api(`/api/fs/list?${params.toString()}`)
+  }
+
+  async function createFsDir(parent, name) {
+    const params = new URLSearchParams({ lang: currentLang() })
+    return api(`/api/fs/mkdir?${params.toString()}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: JSON.stringify({ parent, name }),
+    })
+  }
+
   async function saveConfig(next) {
     try {
       apply(config, await api('/api/config', {
@@ -67,9 +117,12 @@ export function useLumixApi() {
       error.message = ''
       return { ok: true }
     } catch (err) {
+      const serverMsg = err && err.message ? err.message.trim() : ''
       return {
         ok: false,
-        message: '保存失败：请检查目标目录是否为绝对路径、并发数是否在 1–8 之间，并确认没有正在同步的任务。',
+        message: serverMsg && /[\u4e00-\u9fa5]/.test(serverMsg)
+          ? serverMsg
+          : '保存失败：请确认所选目录有写入权限、并发数在 1–8 之间，且没有正在同步的任务。',
       }
     }
   }
@@ -99,7 +152,10 @@ export function useLumixApi() {
       apply(task, await api('/api/task?action=start', fetchOptions))
       error.message = ''
     } catch (err) {
-      error.message = '无法启动同步：请确认相机已配对、目标目录已设置。'
+      const serverMsg = err && err.message ? err.message.trim() : ''
+      error.message = serverMsg && /[\u4e00-\u9fa5]/.test(serverMsg)
+        ? serverMsg
+        : '无法启动同步：请确认相机已配对、目标目录已选择并可写入。'
     }
     await refresh()
   }
@@ -130,5 +186,5 @@ export function useLumixApi() {
     await refresh()
   }
 
-  return { config, pairing, task, health, error, refresh, loadConfig, saveConfig, pairingAction, startTask, cancelTask, loadGallery, thumbUrl }
+  return { config, fsContext, pairing, task, health, error, setLanguage, refresh, loadConfig, loadFsContext, listFsDir, createFsDir, saveConfig, pairingAction, startTask, cancelTask, loadGallery, thumbUrl }
 }

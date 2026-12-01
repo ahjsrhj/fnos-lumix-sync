@@ -242,7 +242,7 @@ export default {
   template: `
 <section class="page gallery-page">
   <header class="page-head gallery-head">
-    <div>
+    <div class="page-head-copy">
       <span class="kicker">CAMERA GALLERY</span>
       <h2>相机照片</h2>
       <p v-if="pairing.paired">
@@ -262,12 +262,6 @@ export default {
       <button class="ghost mini-btn" v-if="data.items.length" :disabled="loading" @click="toggleSelectPage">
         <UiIcon name="check"/>{{ allPageSelected ? '取消全选' : '全选本页' }}
       </button>
-      <button class="ghost mini-btn" v-if="selectedCount" @click="clearSelection">
-        清空 ({{ selectedCount }})
-      </button>
-      <button class="primary mini-btn" v-if="selectedCount" :disabled="busy" @click="syncSelected">
-        <UiIcon name="play"/>同步选中 ({{ selectedCount }})
-      </button>
       <button class="ghost mini-btn" :disabled="busy" title="定位本地最新照片在相机中的位置，仅拉取该照片之后的新增照片" @click="syncIncremental">
         <UiIcon name="bolt"/>增量同步
       </button>
@@ -276,6 +270,16 @@ export default {
       </button>
     </div>
   </header>
+
+  <div class="gallery-selection-bar" v-if="pairing.paired && selectedCount">
+    <span>已选中 <strong>{{ selectedCount }}</strong> 张照片</span>
+    <div class="gallery-selection-actions">
+      <button class="primary mini-btn" :disabled="busy" @click="syncSelected">
+        <UiIcon name="play"/>同步选中 ({{ selectedCount }})
+      </button>
+      <button class="on-dark ghost mini-btn" @click="clearSelection">清空</button>
+    </div>
+  </div>
 
   <div class="gallery-shell panel">
     <div class="gallery-nav" v-if="pairing.paired && (breadcrumbs.length > 1 || data.containers.length)">
@@ -375,6 +379,7 @@ export default {
       </span>
       <div class="pager">
         <button class="ghost mini" :disabled="pageIndex <= 1 || loading" @click="prevPage">上一页</button>
+        <span class="pager-compact mono">{{ pageIndex }} / {{ totalPages }}</span>
         <div class="page-pills" role="navigation" aria-label="分页导航">
           <template v-for="(token, idx) in pageTokens" :key="String(token) + '-' + idx">
             <span v-if="token === '…'" class="page-ellipsis">…</span>
@@ -406,19 +411,19 @@ export default {
     </footer>
   </div>
 
-  <div class="overlay" v-if="activeItem" @click.self="closeLightbox">
+  <div class="overlay lightbox-overlay" v-if="activeItem" @click.self="closeLightbox">
     <div class="lightbox">
       <header class="lightbox-head">
-        <div>
+        <div class="lightbox-title">
           <strong>{{ activeItem.title }}</strong>
           <small>{{ formatPhotoDate(activeItem.date) }} · {{ activeItem.formats.join(' + ') }} · {{ formatBytes(activeItem.size) }}<template v-if="activeItem.rawSize && activeItem.rawSize !== activeItem.size"> (RAW {{ formatBytes(activeItem.rawSize) }})</template></small>
         </div>
         <div class="lightbox-actions">
           <span v-if="activeItem.synced" class="badge-pill synced">已同步</span>
-          <button class="ghost mini-btn" @click="toggleSelect(activeItem.id)">
+          <button class="ghost mini-btn desktop-only" @click="toggleSelect(activeItem.id)">
             <UiIcon name="check"/>{{ selected.has(activeItem.id) ? '已选中' : '选中' }}
           </button>
-          <button class="primary mini-btn" :disabled="busy" @click="syncSingle(activeItem)">
+          <button class="primary mini-btn desktop-only" :disabled="busy" @click="syncSingle(activeItem)">
             <UiIcon name="play"/>同步这张
           </button>
           <button class="ghost icon" aria-label="关闭预览" @click="closeLightbox"><UiIcon name="close"/></button>
@@ -436,6 +441,16 @@ export default {
         </div>
         <button class="lightbox-nav next" :disabled="lightboxIndex >= data.items.length - 1" aria-label="下一张" @click="stepLightbox(1)">›</button>
       </div>
+      <footer class="lightbox-mobile-bar">
+        <button class="ghost" :disabled="lightboxIndex <= 0" @click="stepLightbox(-1)">‹ 上一张</button>
+        <button class="ghost" @click="toggleSelect(activeItem.id)">
+          <UiIcon name="check"/>{{ selected.has(activeItem.id) ? '已选' : '选中' }}
+        </button>
+        <button class="primary" :disabled="busy" @click="syncSingle(activeItem)">
+          <UiIcon name="play"/>同步
+        </button>
+        <button class="ghost" :disabled="lightboxIndex >= data.items.length - 1" @click="stepLightbox(1)">下一张 ›</button>
+      </footer>
     </div>
   </div>
 </section>`,

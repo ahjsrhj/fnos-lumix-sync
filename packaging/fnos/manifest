@@ -1,7 +1,7 @@
 appname=lumixsync
 version=0.1.0
 display_name=LUMIX Sync
-desc=LUMIX camera sync application shell
+desc=松下 LUMIX 相机局域网无线照片同步工具，支持相机图库预览与增量备份到飞牛 NAS
 maintainer=LUMIX Sync
 distributor=LUMIX Sync
 source=thirdparty
@@ -10,4 +10,6 @@ os_min_version=1.1.3100
 desktop_uidir=ui
 desktop_applaunchname=lumixsync.main
 ctl_stop=true
+checkport=false
 disable_authorization_path=false
+micro_app=true

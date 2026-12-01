@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -33,6 +34,10 @@ func (runtime *Runtime) StartTask() error {
 }
 
 func (runtime *Runtime) StartTaskWithOptions(options TaskOptions) error {
+	return runtime.StartTaskForUser(context.Background(), GatewayUser{}, options)
+}
+
+func (runtime *Runtime) StartTaskForUser(reqCtx context.Context, user GatewayUser, options TaskOptions) error {
 	mode := strings.TrimSpace(options.Mode)
 	if mode == "" {
 		mode = "incremental"
@@ -51,6 +56,11 @@ func (runtime *Runtime) StartTaskWithOptions(options TaskOptions) error {
 		}
 		if len(selected) == 0 {
 			return errors.New("please select at least one photo to sync")
+		}
+	}
+	if targetDir := runtime.Config().TargetDirectory; targetDir != "" {
+		if err := runtime.validateTargetDirectoryAccess(reqCtx, user, targetDir); err != nil {
+			return err
 		}
 	}
 	runtime.mu.Lock()
@@ -119,6 +129,7 @@ func friendlyTaskError(err error) string {
 		return "同步失败；请检查相机状态、网络与目标目录。"
 	}
 	msg := err.Error()
+	lower := strings.ToLower(msg)
 	switch {
 	case strings.Contains(msg, "HTTP 403"):
 		return "同步失败：相机会话已过期或被拒绝（HTTP 403），请重新配对后再试。"
@@ -128,6 +139,12 @@ func friendlyTaskError(err error) string {
 		return "同步失败：相机媒体库尚未就绪，请稍后重试。"
 	case strings.Contains(msg, "combined RAW/JPEG"):
 		return "同步失败：检测到组合 RAW+JPEG 资源，当前版本尚在适配中。"
+	case errors.Is(err, os.ErrPermission) || strings.Contains(lower, "permission denied") || strings.Contains(lower, "read-only file system"):
+		return "同步失败：目标目录无写入权限或授权已失效，请在设置中通过文件系统重新选择可写目录。"
+	case errors.Is(err, os.ErrNotExist) || strings.Contains(lower, "no such file or directory"):
+		return "同步失败：保存目录不存在或不可访问，请在设置中重新选择保存目录。"
+	case strings.Contains(lower, "no space left on device"):
+		return "同步失败：NAS 目标存储空间不足，请清理空间或更换保存目录。"
 	default:
 		return "同步失败；请检查相机状态、网络与目标目录。"
 	}

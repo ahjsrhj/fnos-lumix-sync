@@ -14,9 +14,10 @@ import (
 var assets embed.FS
 
 const (
-	uiDir         = "web/ui/"
-	uiShell       = "web/ui/index.html"
-	gatewayPrefix = "/app/lumixsync"
+	uiDir             = "web/ui/"
+	uiShell           = "web/ui/index.html"
+	authCallbackShell = "web/ui/auth-callback.html"
+	gatewayPrefix     = "/app/lumixsync"
 )
 
 func Handler(version string) http.Handler {
@@ -77,6 +78,12 @@ func HandlerWithBasePath(version string, runtime *Runtime, defaultBasePath strin
 			}
 		case "/api/config":
 			handleConfig(response, request, runtime)
+		case "/api/fs/context":
+			handleFSContext(response, request, runtime)
+		case "/api/fs/list":
+			handleFSList(response, request, runtime)
+		case "/api/fs/mkdir":
+			handleFSMkdir(response, request, runtime)
 		case "/api/task":
 			handleTask(response, request, runtime)
 		case "/api/gallery":
@@ -89,12 +96,18 @@ func HandlerWithBasePath(version string, runtime *Runtime, defaultBasePath strin
 				return
 			}
 			writeJSON(response, http.StatusOK, runtime.Diagnostics())
+		case "/auth-callback", "/auth-callback/":
+			if request.Method != http.MethodGet && request.Method != http.MethodHead {
+				methodNotAllowed(response, http.MethodGet, http.MethodHead)
+				return
+			}
+			serveHTML(response, request, authCallbackShell, resolveBasePath(request, hasGatewayPrefix, defaultBasePath))
 		case "", "/", "/gallery", "/connection", "/activity", "/settings":
 			if request.Method != http.MethodGet && request.Method != http.MethodHead {
 				methodNotAllowed(response, http.MethodGet, http.MethodHead)
 				return
 			}
-			serveShell(response, request, resolveBasePath(request, hasGatewayPrefix, defaultBasePath))
+			serveHTML(response, request, uiShell, resolveBasePath(request, hasGatewayPrefix, defaultBasePath))
 		default:
 			if strings.HasPrefix(path, "/ui/") {
 				if request.Method != http.MethodGet && request.Method != http.MethodHead {
@@ -139,9 +152,9 @@ func sanitizeBasePath(value string) string {
 	return strings.TrimRight(value, "/")
 }
 
-// serveShell renders the embedded HTML shell with static asset URLs scoped to the active gateway base path.
-func serveShell(response http.ResponseWriter, request *http.Request, basePath string) {
-	data, err := assets.ReadFile(uiShell)
+// serveHTML renders an embedded HTML page with static asset URLs scoped to the active gateway base path.
+func serveHTML(response http.ResponseWriter, request *http.Request, filePath, basePath string) {
+	data, err := assets.ReadFile(filePath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			http.Error(response, "not found", http.StatusNotFound)
@@ -154,6 +167,8 @@ func serveShell(response http.ResponseWriter, request *http.Request, basePath st
 		html := string(data)
 		html = strings.ReplaceAll(html, `href="/ui/`, `href="`+basePath+`/ui/`)
 		html = strings.ReplaceAll(html, `src="/ui/`, `src="`+basePath+`/ui/`)
+		html = strings.ReplaceAll(html, `from '/ui/`, `from '`+basePath+`/ui/`)
+		html = strings.ReplaceAll(html, `from "/ui/`, `from "`+basePath+`/ui/`)
 		data = []byte(html)
 	}
 	response.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -202,6 +217,13 @@ func handleConfig(response http.ResponseWriter, request *http.Request, runtime *
 			http.Error(response, "invalid JSON", http.StatusBadRequest)
 			return
 		}
+		config.TargetDirectory = strings.TrimSpace(config.TargetDirectory)
+		if config.TargetDirectory != "" {
+			if err := runtime.validateTargetDirectoryAccess(request.Context(), gatewayUserFromRequest(request), config.TargetDirectory); err != nil {
+				http.Error(response, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
 		if err := runtime.UpdateConfig(config); err != nil {
 			http.Error(response, err.Error(), http.StatusBadRequest)
 			return
@@ -233,7 +255,7 @@ func handleTask(response http.ResponseWriter, request *http.Request, runtime *Ru
 					return
 				}
 			}
-			if err := runtime.StartTaskWithOptions(options); err != nil {
+			if err := runtime.StartTaskForUser(request.Context(), gatewayUserFromRequest(request), options); err != nil {
 				http.Error(response, err.Error(), http.StatusConflict)
 				return
 			}

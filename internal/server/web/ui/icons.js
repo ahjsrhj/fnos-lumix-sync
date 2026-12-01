@@ -9,6 +9,8 @@ const paths = {
   settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.4M12 18.8v2.4M4.9 4.9l1.7 1.7M17.4 17.4l1.7 1.7M2.8 12h2.4M18.8 12h2.4M4.9 19.1l1.7-1.7M17.4 6.6l1.7-1.7"/>',
   wifi: '<path d="M4 9.5a11.5 11.5 0 0 1 16 0"/><path d="M7 12.8a7.2 7.2 0 0 1 10 0"/><path d="M9.8 16a3 3 0 0 1 4.4 0"/><circle cx="12" cy="19" r=".8" fill="currentColor"/>',
   folder: '<path d="M3.5 7a2 2 0 0 1 2-2h3.2l1.8 2h8A2 2 0 0 1 20.5 9v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7Z"/>',
+  folderPlus: '<path d="M3.5 7a2 2 0 0 1 2-2h3.2l1.8 2h8A2 2 0 0 1 20.5 9v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7Z"/><path d="M12 10.5v5M9.5 13h5"/>',
+  external: '<path d="M14 5h5v5"/><path d="M10 14 19 5"/><path d="M19 13.5V18a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 18V6.5A1.5 1.5 0 0 1 6 5h4.5"/>',
   image: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="M4.5 17l5-5 4.5 4.5 2.5-2.5 3 3"/>',
   skip: '<path d="M5 6l8 6-8 6V6Z"/><path d="M17 6v12"/>',
   alert: '<path d="M12 4.5 21 19H3L12 4.5Z"/><path d="M12 10v4.5M12 17v.2"/>',

@@ -26,7 +26,7 @@ export default {
   template: `
 <section class="page">
   <header class="page-head">
-    <div>
+    <div class="page-head-copy">
       <span class="kicker">PAIRING</span>
       <h2>相机连接</h2>
       <p>首次使用需要配对一次。配对成功后，本进程内可直接开始同步。</p>
@@ -40,7 +40,7 @@ export default {
   <div class="split">
     <section class="panel">
       <div class="step-flow">
-        <div class="step-flow-head"><strong>配对流程</strong><span>共 4 步 · 首次使用约需 1 分钟</span></div>
+        <div class="step-flow-head"><strong>配对流程</strong><span>共 4 步 · 约需 1 分钟</span></div>
         <ol class="steps">
           <li v-for="s in steps" :key="s.index" :class="{done: s.done, current: s.current}">
             <span class="step-no">{{ s.done ? '✓' : String(s.index + 1).padStart(2, '0') }}</span>
@@ -56,7 +56,7 @@ export default {
     </section>
 
     <aside class="panel aside-conn">
-      <div class="cam-tile">
+      <div class="cam-tile" aria-hidden="true">
         <div class="cam-body small">
           <span class="cam-grip"></span><span class="cam-hump"></span>
           <div class="cam-lens"><span class="lens-ring"></span><i class="lens-1"></i><i class="lens-2"></i><i class="lens-glint"></i></div>

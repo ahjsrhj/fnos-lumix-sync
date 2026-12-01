@@ -10,6 +10,14 @@ mkdir -p "$TRIM_PKGVAR" || exit 1
 exec 9>"$TRIM_PKGVAR/lifecycle.lock"
 flock -x 9 || exit 1
 
+report_error() {
+  msg="$1"
+  echo "$msg" >> "$logfile"
+  if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    echo "$msg" > "$TRIM_TEMP_LOGFILE"
+  fi
+}
+
 running() {
   [ -f "$pidfile" ] || return 1
   pid=$(cat "$pidfile")
@@ -21,30 +29,51 @@ case "${1:-}" in
   start)
     if running; then exit 0; fi
     rm -f "$pidfile"
-    if [ -e "$socket" ] || [ -S "$socket" ]; then
-      echo "Socket already exists: $socket; inspect before retrying" >> "$logfile"
+    if [ -S "$socket" ]; then
+      if "$binary" -socket "$socket" -check >/dev/null 2>&1; then
+        report_error "检测到已有 LUMIX Sync 实例占用通信套接字（$socket），请停止旧进程后重试。"
+        exit 1
+      fi
+      echo "Removing stale Unix socket left by previous process: $socket" >> "$logfile"
+      rm -f "$socket" || {
+        report_error "无法清理残留通信套接字（$socket），请检查应用目录权限。"
+        exit 1
+      }
+    elif [ -e "$socket" ]; then
+      report_error "通信套接字路径被非套接字文件占用（$socket），请检查后重试。"
       exit 1
     fi
     "$binary" -socket "$socket" >> "$logfile" 2>&1 9>&- &
     pid=$!
     echo "$pid" > "$pidfile"
     for attempt in 1 2 3 4 5; do
-      if ! running; then rm -f "$pidfile"; exit 1; fi
+      if ! running; then
+        rm -f "$pidfile"
+        report_error "LUMIX Sync 服务启动后异常退出，请查看日志 $logfile。"
+        exit 1
+      fi
       if "$binary" -socket "$socket" -check >> "$logfile" 2>&1; then exit 0; fi
       sleep 1
     done
     if running; then kill "$pid"; fi
     rm -f "$pidfile"
+    report_error "LUMIX Sync 服务启动超时，健康检查未通过，请查看日志 $logfile。"
     exit 1
     ;;
   stop)
     if running; then
-      kill "$pid" || exit 1
+      kill "$pid" || {
+        report_error "无法向 LUMIX Sync 进程（PID $pid）发送停止信号。"
+        exit 1
+      }
       for attempt in 1 2 3 4 5 6 7 8 9 10; do
         if ! running; then break; fi
         sleep 1
       done
-      if running; then echo "Service did not stop: $pid" >> "$logfile"; exit 1; fi
+      if running; then
+        report_error "LUMIX Sync 进程（PID $pid）在超时时间内未停止。"
+        exit 1
+      fi
     fi
     rm -f "$pidfile"
     ;;
@@ -52,5 +81,8 @@ case "${1:-}" in
     if running && "$binary" -socket "$socket" -check >/dev/null 2>&1; then exit 0; fi
     exit 3
     ;;
-  *) echo "Usage: $0 {start|stop|status}" >&2; exit 1;;
+  *)
+    echo "Usage: $0 {start|stop|status}" >&2
+    exit 1
+    ;;
 esac

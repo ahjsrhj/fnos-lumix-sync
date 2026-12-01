@@ -106,6 +106,7 @@ type Runtime struct {
 	thumbCacheBytes  int
 	thumbClient      *http.Client
 	thumbSem         chan struct{}
+	fnos             *fnosOpenAPI
 }
 
 func NewRuntime(version, configPath string) (*Runtime, error) {
@@ -126,6 +127,7 @@ func NewRuntime(version, configPath string) (*Runtime, error) {
 		runTask:         runCameraTask,
 		thumbClient:     &http.Client{Transport: thumbTransport, Timeout: 20 * time.Second},
 		thumbSem:        make(chan struct{}, 1),
+		fnos:            newFnosOpenAPI(""),
 	}
 	if configPath == "" {
 		return runtime, nil
@@ -250,6 +252,7 @@ func (runtime *Runtime) CancelTask() bool {
 func (runtime *Runtime) Diagnostics() map[string]any {
 	runtime.mu.RLock()
 	defer runtime.mu.RUnlock()
+	client := runtime.fnosClient()
 	return map[string]any{
 		"version": runtime.version,
 		"config": map[string]any{
@@ -258,6 +261,12 @@ func (runtime *Runtime) Diagnostics() map[string]any {
 			"discoveryMethod":  runtime.config.DiscoveryMethod,
 			"syncType":         runtime.config.SyncType,
 			"concurrency":      runtime.config.Concurrency,
+		},
+		"fnos": map[string]any{
+			"inFnos":           client.inFnos(GatewayUser{}),
+			"openApiAvailable": client.available(),
+			"sysVersion":       strings.TrimSpace(client.getenv("TRIM_SYS_VERSION")),
+			"sysArch":          strings.TrimSpace(client.getenv("TRIM_SYS_ARCH")),
 		},
 		"task":                  runtime.task,
 		"sensitiveDataIncluded": false,

@@ -1,0 +1,4 @@
+@trimjs/web-app v0.7.0
+Source: https://www.npmjs.com/package/@trimjs/web-app
+Repository: https://github.com/fygonas-labs/web-app
+License: MIT

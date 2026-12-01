@@ -6,8 +6,8 @@ import { formatTime, formatClock, formatDuration, taskLabels } from '../core.js'
 export default {
   name: 'ActivityView',
   components: { UiIcon },
-  props: { task: Object },
-  emits: ['cancel'],
+  props: { task: Object, config: Object, host: Object },
+  emits: ['cancel', 'open-folder'],
   setup(props) {
     const running = computed(() => props.task.state === 'running')
     const done = computed(() => (props.task.completed || 0) + (props.task.skipped || 0) + (props.task.failed || 0))
@@ -33,12 +33,15 @@ export default {
   template: `
 <section class="page">
   <header class="page-head">
-    <div>
+    <div class="page-head-copy">
       <span class="kicker">SESSION LOG</span>
       <h2>同步记录</h2>
       <p>仅展示脱敏信息，不包含相机凭据与完整文件路径。</p>
     </div>
-    <button class="ghost" v-if="running" @click="$emit('cancel')"><UiIcon name="stop"/>取消同步</button>
+    <div class="page-head-actions">
+      <button class="ghost" v-if="host && host.connected && config && config.targetDirectory" @click="$emit('open-folder')"><UiIcon name="folder"/>打开保存目录</button>
+      <button class="ghost" v-if="running" @click="$emit('cancel')"><UiIcon name="stop"/>取消同步</button>
+    </div>
   </header>
 
   <div class="log-grid">
@@ -53,8 +56,10 @@ export default {
     <div class="log-card">
       <div class="log-scroll">
         <div v-for="(l, i) in lines" :key="i" class="log-line" :class="'tone-' + l.tone">
-          <span class="log-time mono">{{ l.time }}</span>
-          <span class="log-tag mono">{{ l.tone === 'alert' ? 'WARN' : l.tone === 'busy' ? 'LIVE' : l.tone === 'ok' ? ' OK ' : 'INFO' }}</span>
+          <span class="log-meta">
+            <span class="log-time mono">{{ l.time || '—' }}</span>
+            <span class="log-tag mono">{{ l.tone === 'alert' ? 'WARN' : l.tone === 'busy' ? 'LIVE' : l.tone === 'ok' ? 'OK' : 'INFO' }}</span>
+          </span>
           <span class="log-text">{{ l.text }}</span>
         </div>
       </div>

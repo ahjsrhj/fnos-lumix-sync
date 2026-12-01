@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>目录授权回调 · LUMIX Sync</title>
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f3ede3;color:#161310;font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans SC",system-ui,sans-serif;padding:20px}
+  .card{max-width:400px;width:100%;background:#fcf9f4;border:1px solid #e3d9ca;border-radius:16px;padding:24px;text-align:center;box-shadow:0 12px 28px rgba(22,19,16,.08)}
+  h1{margin:0 0 8px;font-size:18px;font-weight:700}
+  p{margin:0;color:#807568;font-size:13px}
+  a{display:inline-block;margin-top:16px;padding:8px 16px;border-radius:10px;background:#d23f2c;color:#fff;text-decoration:none;font-weight:600;font-size:13px}
+  @media (prefers-color-scheme:dark){
+    body{background:#14110e;color:#f3e9db}
+    .card{background:#1e1915;border-color:#342c24;box-shadow:0 16px 36px rgba(0,0,0,.45)}
+    p{color:#a89b8c}
+  }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1 id="title">正在完成目录授权…</h1>
+  <p id="desc">完成后将自动关闭此窗口并返回 LUMIX Sync。</p>
+  <a id="back" href="./" style="display:none">返回 LUMIX Sync</a>
+</div>
+<script type="module">
+import { TrimApp } from '/ui/trim-web-app.js'
+
+const AUTH_STATE_STORAGE_KEY = 'lumixsync:fnos-auth-state'
+const AUTH_RESULT_STORAGE_KEY = 'lumixsync:fnos-auth-result'
+const AUTH_MESSAGE_TYPE = 'lumixsync:auth-result'
+const AUTH_CHANNEL_NAME = 'lumixsync-auth'
+
+const titleEl = document.getElementById('title')
+const descEl = document.getElementById('desc')
+const backEl = document.getElementById('back')
+
+const basePath = location.pathname.replace(/\/auth-callback\/?$/, '') || '/'
+backEl.href = basePath
+
+try {
+  const sdk = new TrimApp({ appName: 'lumixsync' })
+  const result = sdk.parseAppAuthCallback(window.location.href)
+
+  let stateValid = false
+  try {
+    const stored = JSON.parse(localStorage.getItem(AUTH_STATE_STORAGE_KEY) || 'null')
+    if (stored && stored.state && result && result.state === stored.state) {
+      stateValid = true
+    }
+  } catch (e) { /* ignore */ }
+
+  if (!stateValid) {
+    titleEl.textContent = '授权状态校验失败'
+    descEl.textContent = '本次授权回调与当前请求不匹配，请返回应用重新选择目录。'
+    backEl.style.display = 'inline-block'
+  } else {
+    const payload = { type: AUTH_MESSAGE_TYPE, result }
+    if (window.opener && !window.opener.closed) {
+      try {
+        window.opener.postMessage(payload, window.location.origin)
+      } catch (e) { /* ignore */ }
+    }
+    if (typeof BroadcastChannel === 'function') {
+      try {
+        const ch = new BroadcastChannel(AUTH_CHANNEL_NAME)
+        ch.postMessage(payload)
+        ch.close()
+      } catch (e) { /* ignore */ }
+    }
+    try {
+      localStorage.setItem(AUTH_RESULT_STORAGE_KEY, JSON.stringify({ ...result, _ts: Date.now() }))
+    } catch (e) { /* ignore */ }
+
+    if (result.status === 'success') {
+      titleEl.textContent = '目录选择已完成'
+      descEl.textContent = '您可以关闭此页面并返回 LUMIX Sync。'
+    } else if (result.status === 'cancel') {
+      titleEl.textContent = '已取消选择'
+      descEl.textContent = '您可以关闭此页面并返回 LUMIX Sync。'
+    } else {
+      titleEl.textContent = '目录授权未完成'
+      descEl.textContent = result.error === 'access_denied'
+        ? '当前账号权限不足，请联系管理员或在应用内重试。'
+        : '请返回 LUMIX Sync 刷新授权状态后重试。'
+    }
+    window.close()
+    setTimeout(() => { backEl.style.display = 'inline-block' }, 400)
+  }
+} catch (err) {
+  titleEl.textContent = '解析回调失败'
+  descEl.textContent = '请返回 LUMIX Sync 并刷新授权目录。'
+  backEl.style.display = 'inline-block'
+}
+</script>
+</body>
+</html>
