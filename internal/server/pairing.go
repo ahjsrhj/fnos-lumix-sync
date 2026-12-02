@@ -160,7 +160,7 @@ func (runtime *Runtime) runPairing(ctx context.Context, run uint64) {
 
 	// LUMIX Sync calls req_acc_g once before entering the req_acc_e poll loop,
 	// reusing the same encrypted client ID and name across ok_under_research and ok_under_research_no_msg.
-	pairing, err := client.BeginForDevice(ctx, id, "lumix-autosave", device)
+	pairing, err := client.BeginForDevice(ctx, id, lumixsync.DefaultClientName, device)
 	if err != nil {
 		fail("相机认证请求失败，请确认相机仍在等待连接。")
 		return

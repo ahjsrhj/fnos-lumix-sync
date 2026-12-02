@@ -46,6 +46,9 @@ func TestPairingWorkflowReusesKeyAndMonitorsConnection(t *testing.T) {
 			atomic.AddInt32(&keyCalls, 1)
 			fmt.Fprint(response, "ok,12345678")
 		case "req_acc_e":
+			if got := request.URL.Query().Get("value2"); got != "0b395a74162f473f87a9cb71" {
+				t.Errorf("unexpected encoded client name: %q", got)
+			}
 			n := atomic.AddInt32(&pollCalls, 1)
 			switch n {
 			case 1:
@@ -126,6 +129,9 @@ func TestPairingManualAddressBypassesSSDP(t *testing.T) {
 			case "req_acc_g":
 				fmt.Fprint(response, "ok,12345678")
 			case "req_acc_e":
+				if got := request.URL.Query().Get("value2"); got != "0b395a74162f473f87a9cb71" {
+					t.Errorf("unexpected encoded client name: %q", got)
+				}
 				fmt.Fprint(response, "ok,S9-Direct,normal,0,direct-session")
 			default:
 				fmt.Fprint(response, "<camrply><result>ok</result></camrply>")

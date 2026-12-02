@@ -17,7 +17,10 @@ import (
 )
 
 const (
-	clientIDPrefix = "4D454930-0100-1000-8001-"
+	// DefaultClientName is the ASCII device name shown on the camera during pairing.
+	// LUMIX req_acc_e encodes 1 byte per character (matching LUMIX Sync N5/o.b) and does not support Chinese/UTF-8.
+	DefaultClientName = "fnos-sync"
+	clientIDPrefix    = "4D454930-0100-1000-8001-"
 	// defaultPairingKey matches LUMIX Sync N5/o.b(): when key == 0, -1875740628 (0x9032782C) is used.
 	defaultPairingKey uint32 = 0x9032782C
 	accctrlMaxRetries        = 5

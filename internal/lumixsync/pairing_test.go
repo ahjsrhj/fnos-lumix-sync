@@ -14,6 +14,7 @@ import (
 func TestEncodeReferenceVectors(t *testing.T) {
 	for _, test := range []struct{ value, expected string }{
 		{"lumix-autosave", "113b417e0d37196a19255b6687a95164"},
+		{DefaultClientName, "0b395a74162f473f87a9cb71"},
 		{"4D454930-0100-1000-8001-ABCDEF012345", "4d62702648650d264867043f48671922407b0422556704223c157653496672574d620720"},
 	} {
 		if actual := encodeValue(test.value, 0x12345678); actual != test.expected {
@@ -21,8 +22,15 @@ func TestEncodeReferenceVectors(t *testing.T) {
 		}
 	}
 	// Key == 0 must substitute defaultPairingKey (0x9032782C, -1875740628 in LUMIX Sync N5/o.b).
-	if encodeValue("lumix-autosave", 0) != encodeValue("lumix-autosave", defaultPairingKey) {
+	if encodeValue(DefaultClientName, 0) != encodeValue(DefaultClientName, defaultPairingKey) {
 		t.Fatal("key 0 did not use defaultPairingKey")
+	}
+	const id = "4D454930-0100-1000-8001-ABCDEF012345"
+	if err := validateIdentity(id, DefaultClientName); err != nil {
+		t.Fatalf("default client name should be valid: %v", err)
+	}
+	if err := validateIdentity(id, "飞牛同步"); err == nil {
+		t.Fatal("expected non-ASCII client name to be rejected")
 	}
 }
 
@@ -37,7 +45,7 @@ func TestPairingAndSession(t *testing.T) {
 		case "req_acc_g":
 			fmt.Fprint(response, "ok,12345678")
 		case "req_acc_e":
-			if request.URL.Query().Get("value") != encodeValue(id, 0x12345678) || request.URL.Query().Get("value2") != encodeValue("lumix-autosave", 0x12345678) {
+			if request.URL.Query().Get("value") != encodeValue(id, 0x12345678) || request.URL.Query().Get("value2") != encodeValue(DefaultClientName, 0x12345678) {
 				t.Error("unexpected pairing parameters")
 			}
 			count++
@@ -61,7 +69,7 @@ func TestPairingAndSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pairing, err := client.Begin(context.Background(), id, "lumix-autosave", "Camera")
+	pairing, err := client.Begin(context.Background(), id, DefaultClientName, "Camera")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +168,7 @@ func TestPairingBusyRetryErrorsAndCancel(t *testing.T) {
 	}
 	client.retryDelay = time.Millisecond
 
-	pairing, err := client.Begin(context.Background(), id, "lumix-autosave", "Camera")
+	pairing, err := client.Begin(context.Background(), id, DefaultClientName, "Camera")
 	if err != nil || keyAttempts != 2 {
 		t.Fatalf("expected err_busy retry on req_acc_g: attempts=%d err=%v", keyAttempts, err)
 	}
