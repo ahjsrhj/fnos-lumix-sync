@@ -140,17 +140,17 @@ export default {
     }
   },
   template: `
-<div class="overlay dirpicker-overlay" @click.self="$emit('close')">
+<div class="overlay z-top" @click.self="$emit('close')">
   <div class="modal dirpicker-modal" role="dialog" aria-modal="true" aria-labelledby="dirpicker-title">
     <span class="modal-handle" aria-hidden="true"></span>
     <header class="modal-head">
       <div>
-        <span class="kicker">FILESYSTEM</span>
         <h3 id="dirpicker-title">选择保存目录</h3>
+        <p>浏览已授权目录，或新建一个子文件夹</p>
       </div>
       <div class="dirpicker-head-actions">
-        <button class="ghost icon" title="刷新目录" aria-label="刷新目录" :disabled="loading" @click="reloadAll"><UiIcon name="refresh"/></button>
-        <button class="ghost icon" aria-label="关闭" @click="$emit('close')"><UiIcon name="close"/></button>
+        <button class="icon-btn" :class="{'is-spinning': loading}" title="刷新目录" aria-label="刷新目录" :disabled="loading" @click="reloadAll"><UiIcon name="refresh"/></button>
+        <button class="icon-btn" aria-label="关闭" @click="$emit('close')"><UiIcon name="close"/></button>
       </div>
     </header>
 
@@ -159,8 +159,8 @@ export default {
         <button
           v-for="r in roots"
           :key="r.path"
-          class="root-chip"
-          :class="{active: currentRoot === r.path}"
+          class="chip"
+          :class="{on: currentRoot === r.path}"
           :title="r.displayPath"
           @click="browse(r.path)"
         >
@@ -170,19 +170,19 @@ export default {
       </div>
 
       <div class="dirpicker-nav" v-if="currentPath">
-        <div class="breadcrumbs">
+        <div class="crumbs">
           <template v-for="(crumb, idx) in breadcrumbs" :key="crumb.path">
             <span v-if="idx > 0" class="crumb-sep">/</span>
             <button
-              class="crumb-btn"
+              class="crumb"
               :class="{current: idx === breadcrumbs.length - 1}"
               @click="browse(crumb.path)"
             >{{ crumb.name }}</button>
           </template>
         </div>
         <div class="dirpicker-nav-actions">
-          <button v-if="parentPath" class="ghost mini" :disabled="loading" @click="browse(parentPath)">上级目录</button>
-          <button v-if="writable" class="ghost mini" :disabled="loading" @click="openCreateForm">
+          <button v-if="parentPath" class="btn btn-ghost btn-sm" :disabled="loading" @click="browse(parentPath)"><UiIcon name="chevronLeft"/>上级目录</button>
+          <button v-if="writable" class="btn btn-ghost btn-sm" :disabled="loading" @click="openCreateForm">
             <UiIcon name="folderPlus"/>新建文件夹
           </button>
         </div>
@@ -200,37 +200,37 @@ export default {
             :disabled="createBusy"
           />
         </div>
-        <button type="submit" class="primary mini-btn" :disabled="!newFolderName.trim() || createBusy">创建</button>
-        <button type="button" class="ghost mini-btn" :disabled="createBusy" @click="creating = false">取消</button>
+        <button type="submit" class="btn btn-primary btn-sm" :disabled="!newFolderName.trim() || createBusy">创建</button>
+        <button type="button" class="btn btn-ghost btn-sm" :disabled="createBusy" @click="creating = false">取消</button>
       </form>
 
       <div class="dirpicker-stage">
-        <div class="dirpicker-empty" v-if="!hasRoots && !loading">
-          <span class="empty-icon"><UiIcon name="folder"/></span>
+        <div class="empty" v-if="!hasRoots && !loading">
+          <span class="empty-ico"><UiIcon name="folder"/></span>
           <strong>尚未授权可访问目录</strong>
           <p v-if="fsContext.inFnos">请先通过飞牛文件选择器授权保存目录，或在 fnOS「系统设置 → 应用 → 松下同步 → 文件夹授权」中添加可写目录后刷新。</p>
           <p v-else>当前没有可浏览的目录，请刷新重试。</p>
-          <div class="dirpicker-empty-actions">
-            <button v-if="canNativePick" class="primary mini-btn" @click="$emit('native-pick')"><UiIcon name="folder"/>打开飞牛文件选择器</button>
-            <button v-if="canOpenSettings" class="ghost mini-btn" @click="$emit('open-settings')"><UiIcon name="external"/>打开应用设置</button>
-            <button class="ghost mini-btn" @click="reloadAll"><UiIcon name="refresh"/>刷新</button>
+          <div class="empty-actions">
+            <button v-if="canNativePick" class="btn btn-primary btn-sm" @click="$emit('native-pick')"><UiIcon name="folder"/>打开飞牛文件选择器</button>
+            <button v-if="canOpenSettings" class="btn btn-ghost btn-sm" @click="$emit('open-settings')"><UiIcon name="external"/>打开应用设置</button>
+            <button class="btn btn-ghost btn-sm" @click="reloadAll"><UiIcon name="refresh"/>刷新</button>
           </div>
         </div>
 
-        <div class="dirpicker-empty" v-else-if="loading && entries.length === 0">
-          <span class="empty-icon busy"><UiIcon name="refresh"/></span>
+        <div class="empty" v-else-if="loading && entries.length === 0">
+          <span class="empty-ico busy"><UiIcon name="refresh"/></span>
           <strong>正在读取目录…</strong>
         </div>
 
-        <div class="dirpicker-empty" v-else-if="error && !currentPath">
-          <span class="empty-icon alert"><UiIcon name="alert"/></span>
+        <div class="empty" v-else-if="error && !currentPath">
+          <span class="empty-ico alert"><UiIcon name="alert"/></span>
           <strong>无法打开目录</strong>
           <p>{{ error }}</p>
-          <button class="ghost mini-btn" @click="reloadAll"><UiIcon name="refresh"/>重试</button>
+          <div class="empty-actions"><button class="btn btn-ghost btn-sm" @click="reloadAll"><UiIcon name="refresh"/>重试</button></div>
         </div>
 
-        <div class="dirpicker-empty" v-else-if="entries.length === 0">
-          <span class="empty-icon"><UiIcon name="folder"/></span>
+        <div class="empty" v-else-if="entries.length === 0">
+          <span class="empty-ico"><UiIcon name="folder"/></span>
           <strong>此目录下没有子文件夹</strong>
           <p>可以直接点击下方「选择此目录」将照片保存到当前位置，或新建一个子文件夹。</p>
         </div>
@@ -248,8 +248,8 @@ export default {
       </div>
 
       <p class="dirpicker-note" v-if="truncated">目录项较多，当前仅展示前 500 个子文件夹。</p>
-      <p class="modal-error" v-if="error && currentPath">{{ error }}</p>
-      <p class="modal-warn" v-else-if="currentPath && !writable">
+      <p class="callout error" v-if="error && currentPath"><UiIcon name="alert"/><span>{{ error }}</span></p>
+      <p class="callout warn" v-else-if="currentPath && !writable">
         <UiIcon name="alert"/>
         <span>当前目录没有写入权限，请选择或授权一个可写文件夹。</span>
       </p>
@@ -261,8 +261,8 @@ export default {
         <strong>{{ displayPath || currentPath || '未选择' }}</strong>
       </div>
       <div>
-        <button class="ghost" @click="$emit('close')">取消</button>
-        <button class="primary" :disabled="!currentPath || !writable || loading" @click="confirmSelect">
+        <button class="btn btn-ghost" @click="$emit('close')">取消</button>
+        <button class="btn btn-primary" :disabled="!currentPath || !writable || loading" @click="confirmSelect">
           <UiIcon name="check"/>选择此目录
         </button>
       </div>

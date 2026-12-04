@@ -1,13 +1,7 @@
 // Vue is loaded globally by index.html.
 const { ref, reactive, computed, watch, onMounted, onBeforeUnmount } = window.Vue
 import UiIcon from '../icons.js'
-
-function formatBytes(bytes) {
-  if (!bytes || bytes <= 0) return '—'
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-}
+import { formatBytes } from '../core.js'
 
 function formatPhotoDate(raw) {
   if (!raw) return '—'
@@ -53,6 +47,7 @@ export default {
     const selected = ref(new Set())
     const selectedMeta = ref(new Map())
     const brokenThumbs = ref(new Set())
+    const brokenPreviews = ref(new Set())
     const lightboxIndex = ref(-1)
     const actionNotice = reactive({ tone: '', text: '' })
     let noticeTimer = 0
@@ -176,6 +171,7 @@ export default {
         data.camera = res.camera || ''
         jumpInput.value = String(Math.floor(data.start / pageSize) + 1)
         brokenThumbs.value = new Set()
+        brokenPreviews.value = new Set()
 
         // Keep selectedMeta synced with latest item metadata from server.
         if (selectedMeta.value.size > 0) {
@@ -274,6 +270,12 @@ export default {
       const next = new Set(brokenThumbs.value)
       next.add(id)
       brokenThumbs.value = next
+    }
+
+    function onPreviewError(id) {
+      const next = new Set(brokenPreviews.value)
+      next.add(id)
+      brokenPreviews.value = next
     }
 
     function openLightbox(index) {
@@ -477,12 +479,12 @@ export default {
     })
 
     return {
-      loading, errorMsg, order, jumpInput, stageEl, data, breadcrumbs, selected, brokenThumbs, lightboxIndex,
+      loading, errorMsg, order, jumpInput, stageEl, data, breadcrumbs, selected, brokenThumbs, brokenPreviews, lightboxIndex,
       actionNotice, deleteDialog,
       busy, selectedCount, selectedSyncedCount, allPageSelected, pageIndex, totalPages, pageTokens, activeItem,
       canConfirmDelete, deleteConfirmLabel, deleteWarningText,
       photoThumbUrl, fetchPage, toggleOrder, goToPage, jumpToInput, openFolder, jumpBreadcrumb, toggleSelect, toggleSelectPage, clearSelection,
-      onThumbError, openLightbox, closeLightbox, stepLightbox,
+      onThumbError, onPreviewError, openLightbox, closeLightbox, stepLightbox,
       openDeleteSelected, openDeleteSingle, closeDeleteDialog, confirmDelete, clearNotice,
       syncSelected, syncSingle, syncIncremental, syncFull, prevPage, nextPage,
       formatBytes, formatPhotoDate,
@@ -492,7 +494,6 @@ export default {
 <section class="page gallery-page">
   <header class="page-head gallery-head">
     <div class="page-head-copy">
-      <span class="kicker">CAMERA GALLERY</span>
       <h2>相机照片</h2>
       <p v-if="pairing.paired">
         {{ data.camera || pairing.camera || 'LUMIX' }} · 共 {{ data.total }} 项
@@ -500,88 +501,90 @@ export default {
       </p>
       <p v-else>浏览相机 SD 卡中的照片与缩略图，支持按需勾选同步、增量同步或全量同步。</p>
     </div>
-
-    <div class="gallery-toolbar" v-if="pairing.paired">
-      <button class="ghost mini-btn" :disabled="loading || busy" @click="toggleOrder" title="切换照片排序方式">
-        {{ order === 'desc' ? '由新到旧 ↓' : '由旧到新 ↑' }}
-      </button>
-      <button class="ghost mini-btn" :disabled="loading || busy" @click="fetchPage(data.objectId, data.start, true)">
-        <UiIcon name="refresh"/>刷新
-      </button>
-      <button class="ghost mini-btn" v-if="data.items.length" :disabled="loading" @click="toggleSelectPage">
-        <UiIcon name="check"/>{{ allPageSelected ? '取消全选' : '全选本页' }}
-      </button>
-      <button class="ghost mini-btn" :disabled="busy" title="定位本地最新照片在相机中的位置，仅拉取该照片之后的新增照片" @click="syncIncremental">
-        <UiIcon name="bolt"/>增量同步
-      </button>
-      <button class="ghost mini-btn" :disabled="busy" title="对比本地目录与相机全部照片，仅下载缺失照片并跳过已存在文件" @click="syncFull">
-        <UiIcon name="save"/>全量同步
-      </button>
-    </div>
   </header>
 
-  <div class="gallery-notice" v-if="actionNotice.text" :class="'tone-' + (actionNotice.tone || 'ok')" role="status">
+  <div class="notice" v-if="actionNotice.text" :class="'tone-' + (actionNotice.tone === 'warn' ? 'warn' : 'ok')" role="status">
     <UiIcon :name="actionNotice.tone === 'warn' ? 'alert' : 'check'"/>
     <span>{{ actionNotice.text }}</span>
-    <button class="notice-close" aria-label="关闭提示" @click="clearNotice"><UiIcon name="close"/></button>
+    <button class="x" aria-label="关闭提示" @click="clearNotice"><UiIcon name="close" :size="13"/></button>
   </div>
 
-  <div class="gallery-selection-bar" v-if="pairing.paired && selectedCount">
+  <div class="selbar" v-if="pairing.paired && selectedCount">
     <span>
       已选中 <strong>{{ selectedCount }}</strong> 张照片
       <template v-if="selectedSyncedCount"> · 其中 <strong>{{ selectedSyncedCount }}</strong> 张已同步</template>
     </span>
-    <div class="gallery-selection-actions">
-      <button class="primary mini-btn" :disabled="busy" @click="syncSelected">
+    <div class="selbar-actions">
+      <button class="btn btn-primary btn-sm" :disabled="busy" @click="syncSelected">
         <UiIcon name="play"/>同步选中 ({{ selectedCount }})
       </button>
-      <button class="on-dark danger-ghost mini-btn" :disabled="busy || loading" @click="openDeleteSelected">
+      <button class="btn btn-danger-ghost btn-sm" :disabled="busy || loading" @click="openDeleteSelected">
         <UiIcon name="trash"/>删除
       </button>
-      <button class="on-dark ghost mini-btn" @click="clearSelection">清空</button>
+      <button class="btn btn-ghost btn-sm" @click="clearSelection">清空</button>
     </div>
   </div>
 
-  <div class="gallery-shell panel">
-    <div class="gallery-nav" v-if="pairing.paired && (breadcrumbs.length > 1 || data.containers.length)">
-      <div class="breadcrumbs">
-        <template v-for="(crumb, idx) in breadcrumbs" :key="crumb.id + '-' + idx">
-          <span v-if="idx > 0" class="crumb-sep">/</span>
-          <button class="crumb-btn" :class="{current: idx === breadcrumbs.length - 1}" @click="jumpBreadcrumb(idx)">
-            {{ crumb.title }}
-          </button>
-        </template>
-      </div>
-      <div class="folder-chips" v-if="data.containers.length">
-        <button v-for="folder in data.containers" :key="folder.id" class="folder-chip" @click="openFolder(folder)">
+  <div class="gallery-shell">
+    <div class="gallery-bar" v-if="pairing.paired" style="border:0;border-radius:0;box-shadow:none;border-bottom:1px solid var(--line)">
+      <div class="gallery-bar-left">
+        <div class="crumbs">
+          <template v-for="(crumb, idx) in breadcrumbs" :key="crumb.id + '-' + idx">
+            <span v-if="idx > 0" class="crumb-sep">/</span>
+            <button class="crumb" :class="{current: idx === breadcrumbs.length - 1}" @click="jumpBreadcrumb(idx)">
+              {{ crumb.title }}
+            </button>
+          </template>
+        </div>
+        <button v-for="folder in data.containers" :key="folder.id" class="chip" @click="openFolder(folder)">
           <UiIcon name="folder"/><span>{{ folder.title }}</span>
+        </button>
+      </div>
+      <div class="gallery-bar-right">
+        <div class="seg" role="group" aria-label="排序">
+          <button :class="{on: order === 'desc'}" :disabled="loading || busy" @click="order === 'desc' ? null : toggleOrder()">最新优先</button>
+          <button :class="{on: order === 'asc'}" :disabled="loading || busy" @click="order === 'asc' ? null : toggleOrder()">最早优先</button>
+        </div>
+        <button class="icon-btn" :class="{'is-spinning': loading}" :disabled="loading || busy" title="刷新照片列表" aria-label="刷新照片列表" @click="fetchPage(data.objectId, data.start, true)"><UiIcon name="refresh"/></button>
+        <button class="btn btn-ghost btn-sm" v-if="data.items.length" :disabled="loading" @click="toggleSelectPage">
+          <UiIcon name="check"/>{{ allPageSelected ? '取消全选' : '全选本页' }}
+        </button>
+        <button class="btn btn-ghost btn-sm" :disabled="busy" title="定位本地最新照片在相机中的位置，仅拉取该照片之后的新增照片" @click="syncIncremental">
+          <UiIcon name="bolt"/>增量同步
+        </button>
+        <button class="btn btn-ghost btn-sm" :disabled="busy" title="对比本地目录与相机全部照片，仅下载缺失照片并跳过已存在文件" @click="syncFull">
+          <UiIcon name="layers"/>全量同步
         </button>
       </div>
     </div>
 
     <div class="gallery-stage" ref="stageEl">
-      <div class="gallery-empty" v-if="!pairing.paired">
-        <span class="empty-icon"><UiIcon name="camera"/></span>
+      <div class="empty" v-if="!pairing.paired">
+        <span class="empty-ico"><UiIcon name="camera"/></span>
         <strong>尚未连接相机</strong>
         <p>请先在「相机连接」页完成局域网配对；打开照片浏览时会自动将相机切换到回放模式。</p>
-        <button class="primary" @click="$emit('open-connection')"><UiIcon name="connect"/>前往相机连接</button>
+        <div class="empty-actions">
+          <button class="btn btn-primary" @click="$emit('open-connection')"><UiIcon name="connect"/>前往相机连接</button>
+        </div>
       </div>
 
-      <div class="gallery-empty" v-else-if="loading && data.items.length === 0 && data.containers.length === 0">
-        <span class="empty-icon busy"><UiIcon name="refresh"/></span>
+      <div class="empty" v-else-if="loading && data.items.length === 0 && data.containers.length === 0">
+        <span class="empty-ico busy"><UiIcon name="refresh"/></span>
         <strong>正在读取相机图库…</strong>
         <p>首次浏览会自动切换相机到回放模式并等待 SD 卡媒体库就绪，请稍候。</p>
       </div>
 
-      <div class="gallery-empty" v-else-if="errorMsg">
-        <span class="empty-icon alert"><UiIcon name="alert"/></span>
+      <div class="empty" v-else-if="errorMsg">
+        <span class="empty-ico alert"><UiIcon name="alert"/></span>
         <strong>无法加载照片列表</strong>
         <p>{{ errorMsg }}</p>
-        <button class="primary" @click="fetchPage(data.objectId, data.start, true)"><UiIcon name="refresh"/>重试</button>
+        <div class="empty-actions">
+          <button class="btn btn-primary" @click="fetchPage(data.objectId, data.start, true)"><UiIcon name="refresh"/>重试</button>
+        </div>
       </div>
 
-      <div class="gallery-empty" v-else-if="data.items.length === 0 && data.containers.length === 0">
-        <span class="empty-icon"><UiIcon name="image"/></span>
+      <div class="empty" v-else-if="data.items.length === 0 && data.containers.length === 0">
+        <span class="empty-ico"><UiIcon name="image"/></span>
         <strong>当前目录没有照片</strong>
         <p>相机存储卡中没有可显示的媒体文件，或可点击刷新重新读取。</p>
       </div>
@@ -590,8 +593,9 @@ export default {
         <article
           v-for="(item, idx) in data.items"
           :key="item.id"
-          class="photo-card"
+          class="photo"
           :class="{selected: selected.has(item.id)}"
+          :style="{'--i': idx % 24}"
         >
           <div class="photo-thumb" @click="openLightbox(idx)">
             <img
@@ -602,7 +606,7 @@ export default {
               decoding="async"
               @error="onThumbError(item.id)"
             />
-            <div v-else class="photo-placeholder">
+            <div v-else class="photo-ph">
               <UiIcon :name="item.kind === 'video' ? 'play' : 'image'"/>
               <span>{{ item.formats.join(' + ') }}</span>
             </div>
@@ -617,8 +621,8 @@ export default {
             </button>
 
             <div class="photo-badges">
-              <span v-if="item.synced" class="badge-pill synced">已同步</span>
-              <span class="badge-pill fmt">{{ item.formats.join('+') }}</span>
+              <span v-if="item.synced" class="pill synced">已同步</span>
+              <span class="pill fmt">{{ item.formats.join('+') }}</span>
             </div>
           </div>
 
@@ -639,7 +643,7 @@ export default {
         <template v-if="!config.targetDirectory"> · <button class="link" @click="$emit('edit-settings')">尚未设置目标目录</button></template>
       </span>
       <div class="pager">
-        <button class="ghost mini" :disabled="pageIndex <= 1 || loading" @click="prevPage">上一页</button>
+        <button class="btn btn-ghost btn-sm" :disabled="pageIndex <= 1 || loading" @click="prevPage">上一页</button>
         <span class="pager-compact mono">{{ pageIndex }} / {{ totalPages }}</span>
         <div class="page-pills" role="navigation" aria-label="分页导航">
           <template v-for="(token, idx) in pageTokens" :key="String(token) + '-' + idx">
@@ -653,7 +657,7 @@ export default {
             >{{ token }}</button>
           </template>
         </div>
-        <button class="ghost mini" :disabled="pageIndex >= totalPages || loading" @click="nextPage">下一页</button>
+        <button class="btn btn-ghost btn-sm" :disabled="pageIndex >= totalPages || loading" @click="nextPage">下一页</button>
         <form class="pager-jump" @submit.prevent="jumpToInput">
           <span>跳至</span>
           <input
@@ -666,13 +670,13 @@ export default {
             aria-label="跳转页码"
           />
           <span>/ {{ totalPages }} 页</span>
-          <button type="submit" class="ghost mini" :disabled="loading">跳转</button>
+          <button type="submit" class="btn btn-ghost btn-sm" :disabled="loading">跳转</button>
         </form>
       </div>
     </footer>
   </div>
 
-  <div class="overlay lightbox-overlay" v-if="activeItem" @click.self="closeLightbox">
+  <div class="overlay z-top" v-if="activeItem" @click.self="closeLightbox">
     <div class="lightbox">
       <header class="lightbox-head">
         <div class="lightbox-title">
@@ -680,56 +684,58 @@ export default {
           <small>{{ formatPhotoDate(activeItem.date) }} · {{ activeItem.formats.join(' + ') }} · {{ formatBytes(activeItem.size) }}<template v-if="activeItem.rawSize && activeItem.rawSize !== activeItem.size"> (RAW {{ formatBytes(activeItem.rawSize) }})</template></small>
         </div>
         <div class="lightbox-actions">
-          <span v-if="activeItem.synced" class="badge-pill synced">已同步</span>
-          <button class="ghost mini-btn desktop-only" @click="toggleSelect(activeItem)">
+          <span v-if="activeItem.synced" class="pill synced">已同步</span>
+          <button class="btn btn-ghost btn-sm desktop-only" @click="toggleSelect(activeItem)">
             <UiIcon name="check"/>{{ selected.has(activeItem.id) ? '已选中' : '选中' }}
           </button>
-          <button class="primary mini-btn desktop-only" :disabled="busy" @click="syncSingle(activeItem)">
+          <button class="btn btn-primary btn-sm desktop-only" :disabled="busy" @click="syncSingle(activeItem)">
             <UiIcon name="play"/>同步这张
           </button>
-          <button class="ghost danger mini-btn desktop-only" :disabled="busy || loading" @click="openDeleteSingle(activeItem)">
+          <button class="btn btn-danger-ghost btn-sm desktop-only" :disabled="busy || loading" @click="openDeleteSingle(activeItem)">
             <UiIcon name="trash"/>删除
           </button>
-          <button class="ghost icon" aria-label="关闭预览" @click="closeLightbox"><UiIcon name="close"/></button>
+          <button class="icon-btn" aria-label="关闭预览" @click="closeLightbox"><UiIcon name="close"/></button>
         </div>
       </header>
       <div class="lightbox-body">
         <button class="lightbox-nav prev" :disabled="lightboxIndex <= 0" aria-label="上一张" @click="stepLightbox(-1)">‹</button>
         <img
-          v-if="activeItem.hasPreview"
+          v-if="activeItem.hasPreview && !brokenPreviews.has(activeItem.id)"
+          :key="activeItem.id"
           :src="photoThumbUrl(activeItem, 'preview')"
           :alt="activeItem.title"
+          @error="onPreviewError(activeItem.id)"
         />
-        <div v-else class="photo-placeholder large">
+        <div v-else class="photo-ph large">
           <UiIcon name="image"/><span>此媒体无预览图</span>
         </div>
         <button class="lightbox-nav next" :disabled="lightboxIndex >= data.items.length - 1" aria-label="下一张" @click="stepLightbox(1)">›</button>
       </div>
       <footer class="lightbox-mobile-bar">
-        <button class="ghost nav-only" :disabled="lightboxIndex <= 0" aria-label="上一张" @click="stepLightbox(-1)">‹</button>
-        <button class="ghost" @click="toggleSelect(activeItem)">
+        <button class="btn btn-ghost nav-only" :disabled="lightboxIndex <= 0" aria-label="上一张" @click="stepLightbox(-1)">‹</button>
+        <button class="btn btn-ghost" @click="toggleSelect(activeItem)">
           <UiIcon name="check"/>{{ selected.has(activeItem.id) ? '已选' : '选中' }}
         </button>
-        <button class="primary" :disabled="busy" @click="syncSingle(activeItem)">
+        <button class="btn btn-primary" :disabled="busy" @click="syncSingle(activeItem)">
           <UiIcon name="play"/>同步
         </button>
-        <button class="ghost danger" :disabled="busy || loading" @click="openDeleteSingle(activeItem)">
+        <button class="btn btn-danger-ghost" :disabled="busy || loading" @click="openDeleteSingle(activeItem)">
           <UiIcon name="trash"/>删除
         </button>
-        <button class="ghost nav-only" :disabled="lightboxIndex >= data.items.length - 1" aria-label="下一张" @click="stepLightbox(1)">›</button>
+        <button class="btn btn-ghost nav-only" :disabled="lightboxIndex >= data.items.length - 1" aria-label="下一张" @click="stepLightbox(1)">›</button>
       </footer>
     </div>
   </div>
 
-  <div class="overlay delete-overlay" v-if="deleteDialog.open" @click.self="closeDeleteDialog">
-    <div class="modal delete-modal" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title">
+  <div class="overlay z-high" v-if="deleteDialog.open" @click.self="closeDeleteDialog">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title">
       <div class="modal-handle" aria-hidden="true"></div>
       <header class="modal-head">
         <div>
-          <span class="kicker">DELETE CONFIRMATION</span>
           <h3 id="delete-modal-title">确认删除照片</h3>
+          <p>删除操作不可撤销，请仔细确认范围。</p>
         </div>
-        <button class="ghost icon" aria-label="关闭" :disabled="deleteDialog.submitting" @click="closeDeleteDialog">
+        <button class="icon-btn" aria-label="关闭" :disabled="deleteDialog.submitting" @click="closeDeleteDialog">
           <UiIcon name="close"/>
         </button>
       </header>
@@ -737,8 +743,8 @@ export default {
       <div class="modal-body">
         <p class="delete-summary" v-if="deleteDialog.items.length === 1">
           目标照片：<strong>{{ deleteDialog.items[0].title }}</strong>
-          <span v-if="deleteDialog.syncedCount > 0" class="badge-pill synced">已同步</span>
-          <span v-else class="badge-pill unsynced">未同步</span>
+          <span v-if="deleteDialog.syncedCount > 0" class="badge badge-ok">已同步</span>
+          <span v-else class="badge badge-muted">未同步</span>
         </p>
         <p class="delete-summary" v-else>
           已选中 <strong>{{ deleteDialog.items.length }}</strong> 张照片
@@ -775,19 +781,19 @@ export default {
           </label>
         </div>
 
-        <p :class="deleteDialog.deleteCamera ? 'modal-error' : 'modal-warn'">
+        <p :class="deleteDialog.deleteCamera ? 'callout error' : 'callout warn'">
           <UiIcon name="alert"/>
           <span>{{ deleteWarningText }}</span>
         </p>
 
-        <p class="modal-error" v-if="deleteDialog.error">{{ deleteDialog.error }}</p>
+        <p class="callout error" v-if="deleteDialog.error">{{ deleteDialog.error }}</p>
       </div>
 
       <footer class="modal-foot">
         <span class="kbd-hint desktop-only"><kbd>Esc</kbd> 取消</span>
         <div>
-          <button class="ghost" :disabled="deleteDialog.submitting" @click="closeDeleteDialog">取消</button>
-          <button class="primary danger" :disabled="!canConfirmDelete" @click="confirmDelete">
+          <button class="btn btn-ghost" :disabled="deleteDialog.submitting" @click="closeDeleteDialog">取消</button>
+          <button class="btn btn-danger" :disabled="!canConfirmDelete" @click="confirmDelete">
             <UiIcon name="trash"/>{{ deleteConfirmLabel }}
           </button>
         </div>

@@ -232,78 +232,78 @@ export default {
     }
   },
   template: `
-<div class="overlay settings-overlay" @click.self="$emit('close')">
+<div class="overlay" @click.self="$emit('close')">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
     <span class="modal-handle" aria-hidden="true"></span>
     <header class="modal-head">
-      <div><span class="kicker">SETTINGS</span><h3 id="settings-title">同步设置</h3></div>
-      <button class="ghost icon" @click="$emit('close')" aria-label="关闭"><UiIcon name="close"/></button>
+      <div><h3 id="settings-title">同步设置</h3><p>保存目录、同步内容与相机地址</p></div>
+      <button class="icon-btn" @click="$emit('close')" aria-label="关闭"><UiIcon name="close"/></button>
     </header>
 
     <div class="modal-body">
       <div class="field">
-        <span>保存目录<em>通过文件系统选择</em></span>
-        <div class="dir-picker-card" :class="{empty: !targetPath, invalid: targetStatus && targetStatus.tone === 'alert'}">
-          <div class="dir-picker-main">
-            <span class="dir-picker-ico"><UiIcon name="folder"/></span>
-            <div class="dir-picker-text">
+        <span class="field-label">保存目录<em>通过文件系统选择</em></span>
+        <div class="dir-card" :class="{empty: !targetPath, invalid: targetStatus && targetStatus.tone === 'alert'}">
+          <div class="dir-main">
+            <span class="dir-ico"><UiIcon name="folder"/></span>
+            <div class="dir-text">
               <strong v-if="targetPath" :title="targetDisplay">{{ targetDisplay }}</strong>
-              <strong v-else class="is-placeholder">尚未选择保存目录</strong>
-              <span class="dir-picker-raw mono" v-if="targetPath && targetDisplay !== targetPath" :title="targetPath">{{ targetPath }}</span>
+              <strong v-else class="ph">尚未选择保存目录</strong>
+              <span class="raw mono" v-if="targetPath && targetDisplay !== targetPath" :title="targetPath">{{ targetPath }}</span>
             </div>
-            <span class="dir-status" v-if="targetStatus" :class="'tone-' + targetStatus.tone">{{ targetStatus.label }}</span>
+            <span class="badge" v-if="targetStatus" :class="targetStatus.tone === 'ok' ? 'badge-ok' : targetStatus.tone === 'warn' ? 'badge-warn' : 'badge-alert'">{{ targetStatus.label }}</span>
           </div>
-          <div class="dir-picker-actions">
-            <button id="pick-target" type="button" class="primary mini-btn" :disabled="busy || picking" @click="chooseDirectory">
+          <div class="dir-actions">
+            <button id="pick-target" type="button" class="btn btn-primary btn-sm" :disabled="busy || picking" @click="chooseDirectory">
               <UiIcon name="folder"/>{{ picking ? '打开选择器中…' : (targetPath ? '更换目录' : '选择目录') }}
             </button>
             <button
               v-if="canUseNativePicker && authorizedPaths.length > 0"
               type="button"
-              class="ghost mini-btn"
+              class="btn btn-ghost btn-sm"
               :disabled="busy || picking"
               @click="dirPickerOpen = true"
             >浏览子目录</button>
             <button
               v-if="needsReauth"
               type="button"
-              class="ghost mini-btn"
+              class="btn btn-ghost btn-sm"
               :disabled="busy || picking"
               @click="reauthorizeTarget"
             >重新授权</button>
             <button
               v-if="targetPath && hostConnected"
               type="button"
-              class="ghost mini-btn"
+              class="btn btn-ghost btn-sm"
               title="在飞牛文件管理中打开"
               @click="openTargetInFileManager"
             ><UiIcon name="external"/>打开</button>
             <button
               v-if="hostConnected && fsContext.inFnos && (authorizedPaths.length === 0 || needsReauth)"
               type="button"
-              class="ghost mini-btn"
+              class="btn btn-ghost btn-sm"
               title="打开飞牛应用设置与文件夹授权"
               @click="openHostAppSettings"
             ><UiIcon name="settings"/>应用权限</button>
             <button
               v-if="showRefreshHint || (fsContext.inFnos && authorizedPaths.length === 0)"
               type="button"
-              class="ghost mini-btn"
+              class="btn btn-ghost btn-sm"
               :disabled="picking"
               @click="refreshAuthStatus"
             ><UiIcon name="refresh"/>刷新授权</button>
           </div>
         </div>
 
-        <div class="auth-quick-list" v-if="fsContext.inFnos && authorizedPaths.length > 0">
-          <span class="auth-quick-label">已授权目录</span>
-          <div class="auth-quick-chips">
+        <div class="auth-list" v-if="fsContext.inFnos && authorizedPaths.length > 0">
+          <span class="lbl">已授权目录</span>
+          <div class="auth-chips">
             <button
               v-for="item in authorizedPaths.slice(0, 6)"
               :key="item.path"
               type="button"
-              class="auth-chip"
-              :class="{active: targetPath === item.path}"
+              class="chip"
+              :class="{on: targetPath === item.path}"
               :disabled="busy"
               :title="item.displayPath"
               @click="selectAuthorizedChip(item)"
@@ -313,44 +313,44 @@ export default {
           </div>
         </div>
 
-        <small v-if="fsContext.inFnos">通过飞牛文件系统选择并自动完成目录授权；同步的照片直接写入该目录，同名文件不会覆盖。</small>
-        <small v-else>通过文件系统浏览并选择保存目录；同步的照片直接写入该目录，同名文件不会覆盖。</small>
+        <span class="field-hint" v-if="fsContext.inFnos">通过飞牛文件系统选择并自动完成目录授权；同步的照片直接写入该目录，同名文件不会覆盖。</span>
+        <span class="field-hint" v-else>通过文件系统浏览并选择保存目录；同步的照片直接写入该目录，同名文件不会覆盖。</span>
       </div>
 
       <div class="field">
-        <span>同步内容</span>
-        <div class="segmented">
+        <span class="field-label">同步内容</span>
+        <div class="seg" style="display:grid;grid-template-columns:1fr 1fr">
           <button type="button" :class="{on: draft.syncType === 'photos'}" @click="draft.syncType = 'photos'">JPEG 照片</button>
           <button type="button" :class="{on: draft.syncType === 'photos-and-raw'}" @click="draft.syncType = 'photos-and-raw'">JPEG + RAW</button>
         </div>
       </div>
 
       <div class="field">
-        <span>并发下载</span>
+        <span class="field-label">并发下载<em>1 – 8 路</em></span>
         <div class="stepper">
-          <button type="button" @click="draft.concurrency = Math.max(1, Number(draft.concurrency) - 1)">−</button>
+          <button type="button" aria-label="减少并发" @click="draft.concurrency = Math.max(1, Number(draft.concurrency) - 1)"><UiIcon name="minus"/></button>
           <strong>{{ draft.concurrency }}</strong>
-          <button type="button" @click="draft.concurrency = Math.min(8, Number(draft.concurrency) + 1)">+</button>
-          <small>LAN 内建议 1–2，过高可能拖慢相机。</small>
+          <button type="button" aria-label="增加并发" @click="draft.concurrency = Math.min(8, Number(draft.concurrency) + 1)"><UiIcon name="plus"/></button>
+          <span class="field-hint" style="margin:0">局域网内建议 1–2 路，过高可能拖慢相机。</span>
         </div>
       </div>
 
       <label class="field">
-        <span>相机地址<em>可选</em></span>
+        <span class="field-label">相机地址<em>可选</em></span>
         <div class="input"><UiIcon name="wifi"/><input v-model="draft.cameraAddress" placeholder="留空则自动发现" spellcheck="false"/></div>
-        <small>留空则通过 SSDP 自动发现；填写 IP 或主机名则直连探测，不包含路径与账号信息。</small>
+        <span class="field-hint">留空则通过 SSDP 自动发现；填写 IP 或主机名则直连探测，不包含路径与账号信息。</span>
       </label>
 
-      <p class="modal-warn" v-if="busy"><UiIcon name="alert"/><span>同步进行中，暂不能修改设置。</span></p>
-      <p class="modal-notice" v-if="notice"><UiIcon name="check"/><span>{{ notice }}</span></p>
-      <p class="modal-error" v-if="message">{{ message }}</p>
+      <p class="callout warn" v-if="busy"><UiIcon name="alert"/><span>同步进行中，暂不能修改设置。</span></p>
+      <p class="callout ok" v-if="notice"><UiIcon name="check"/><span>{{ notice }}</span></p>
+      <p class="callout error" v-if="message"><UiIcon name="alert"/><span>{{ message }}</span></p>
     </div>
 
     <footer class="modal-foot">
       <span class="kbd-hint"><kbd>Esc</kbd> 关闭 · <kbd>⌘</kbd><kbd>↵</kbd> 保存</span>
       <div>
-        <button type="button" class="ghost" @click="$emit('close')">取消</button>
-        <button id="save" type="button" class="primary" :disabled="busy || saving || picking" @click="save"><UiIcon name="save"/>{{ saving ? '保存中' : '保存设置' }}</button>
+        <button type="button" class="btn btn-ghost" @click="$emit('close')">取消</button>
+        <button id="save" type="button" class="btn btn-primary" :class="{'is-busy': saving}" :disabled="busy || saving || picking" @click="save"><UiIcon :name="saving ? 'refresh' : 'save'"/>{{ saving ? '保存中' : '保存设置' }}</button>
       </div>
     </footer>
   </div>

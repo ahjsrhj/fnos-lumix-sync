@@ -1,6 +1,6 @@
 // Vue is loaded globally by index.html.
-const { createApp, reactive, watch, onMounted, onBeforeUnmount } = window.Vue
-import { shared as ui, formatTime, formatClock } from './core.js'
+const { createApp, reactive, ref, computed, watch, onMounted, onBeforeUnmount } = window.Vue
+import { shared as ui, formatTime, formatClock, dismissToast } from './core.js'
 import { useLumixApi } from './api.js'
 import { initFnosHostIntegration, setHostTitle, setHostExitTips, openInFileManager } from './trim.js'
 import UiIcon from './icons.js'
@@ -12,12 +12,28 @@ import SettingsModal from './views/settings.js'
 
 const routes = { board: '/', gallery: '/gallery', connection: '/connection', activity: '/activity', settings: '/settings' }
 const viewTitles = { board: '总览', gallery: '相机照片', connection: '相机连接', activity: '同步记录' }
+const viewHints = {
+  board: '连接相机 · 选择目录 · 增量备份',
+  gallery: '浏览相机 SD 卡，勾选或增量同步',
+  connection: '局域网配对一次即可同步',
+  activity: '同步进度与脱敏记录',
+}
+const navItems = [
+  { key: 'board', label: '总览', icon: 'grid' },
+  { key: 'gallery', label: '相机照片', icon: 'image' },
+  { key: 'connection', label: '相机连接', icon: 'camera' },
+  { key: 'activity', label: '同步记录', icon: 'activity' },
+]
 
 function applyTheme(theme) {
   const mode = theme === 'dark' ? 'dark' : 'light'
   document.documentElement.dataset.theme = mode
   const meta = document.querySelector('meta[name="theme-color"]')
-  if (meta) meta.setAttribute('content', mode === 'dark' ? '#14110e' : '#f4efe6')
+  if (meta) meta.setAttribute('content', mode === 'dark' ? '#12100d' : '#f4f0ea')
+}
+
+function systemTheme() {
+  return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
 }
 
 function basePath() {
@@ -52,81 +68,122 @@ function pushView(view) {
 const App = {
   template: `
   <div class="app" :class="'view-' + ui.view">
-    <header class="topbar">
-      <div class="brand" @click="switchView('board')" role="button" tabindex="0" @keydown.enter="switchView('board')">
-        <span class="brand-star" aria-hidden="true">✦</span>
-        <span class="brand-name">
+    <aside class="sidebar">
+      <button class="brand" @click="switchView('board')" aria-label="返回总览">
+        <span class="brand-mark"><UiIcon name="camera"/></span>
+        <span class="brand-text">
           <strong>松下同步</strong>
           <small>LUMIX · FNOS</small>
         </span>
-      </div>
+      </button>
 
-      <nav class="tabs" aria-label="视图">
-        <button :class="{active: ui.view === 'board'}" @click="switchView('board')"><UiIcon name="grid"/><span>总览</span></button>
-        <button :class="{active: ui.view === 'gallery'}" @click="switchView('gallery')"><UiIcon name="image"/><span>相机照片</span></button>
-        <button :class="{active: ui.view === 'connection'}" @click="switchView('connection')"><UiIcon name="camera"/><span>相机连接</span></button>
-        <button :class="{active: ui.view === 'activity'}" @click="switchView('activity')"><UiIcon name="activity"/><span>同步记录</span><span class="tab-badge" v-if="task.state === 'running'" aria-label="同步中">●</span></button>
+      <nav class="side-nav" aria-label="主导航">
+        <button
+          v-for="item in navItems"
+          :key="item.key"
+          :class="{active: ui.view === item.key}"
+          :aria-current="ui.view === item.key ? 'page' : null"
+          @click="switchView(item.key)"
+        >
+          <UiIcon :name="item.icon"/>
+          <span class="nav-label">{{ item.label }}</span>
+          <span v-if="item.key === 'activity' && task.state === 'running'" class="nav-live" aria-label="同步中"></span>
+          <span v-else-if="item.key === 'activity' && task.failed" class="nav-badge">{{ task.failed }}</span>
+        </button>
       </nav>
 
-      <div class="actions">
-        <button class="ghost icon" title="刷新状态" aria-label="刷新状态" @click="refresh"><UiIcon name="refresh"/></button>
-        <button class="ghost icon" title="同步设置" aria-label="同步设置" @click="openSettings"><UiIcon name="settings"/></button>
-        <button class="primary sync-cta" :disabled="task.state === 'running'" @click="startTask()">
-          <UiIcon :name="task.state === 'running' ? 'activity' : 'play'"/>
-          <span>{{ task.state === 'running' ? '同步中' : '立即同步' }}</span>
-        </button>
-      </div>
-    </header>
+      <div class="side-section-label">同步</div>
+      <button
+        class="side-cta"
+        :class="{'is-running': task.state === 'running'}"
+        @click="task.state === 'running' ? cancelTask() : startTask()"
+      >
+        <UiIcon :name="task.state === 'running' ? 'refresh' : 'play'"/>
+        <span>{{ task.state === 'running' ? '同步中 · 点击取消' : '立即同步' }}</span>
+      </button>
 
-    <div class="statline">
-      <span class="stat-pill" :class="health.online ? 'is-online' : 'is-offline'">
-        <i class="status-dot"></i>
-        <span>{{ health.online ? '服务运行中' : '服务不可用' }}</span>
-      </span>
-      <span class="stat-item"><span class="muted">相机</span><strong>{{ config.cameraAddress || '自动发现' }}</strong></span>
-      <span class="divider"></span>
-      <span class="stat-item stat-sync"><span class="muted">上次同步</span><strong>{{ formatTime(task.finishedAt) }}</strong></span>
-      <span class="stat-version mono" v-if="health.version">{{ health.version }}</span>
+      <div class="side-status">
+        <div class="side-status-row">
+          <i class="dot" :class="health.online ? 'ok' : 'off'"></i>
+          <span class="lbl">服务</span>
+          <strong>{{ health.online ? '运行中' : '不可用' }}</strong>
+        </div>
+        <div class="side-status-row">
+          <i class="dot" :class="pairing.paired ? 'ok' : (pairingActive ? 'busy' : '')"></i>
+          <span class="lbl">相机</span>
+          <strong>{{ pairing.paired ? (pairing.camera || '已配对') : pairingLabel }}</strong>
+        </div>
+        <div class="side-status-row">
+          <i class="dot" :class="task.state === 'running' ? 'busy' : ''"></i>
+          <span class="lbl">上次</span>
+          <strong>{{ formatTime(task.finishedAt) }}</strong>
+        </div>
+        <div class="side-status-row" v-if="config.targetDirectory">
+          <UiIcon name="folder" :size="13"/>
+          <strong :title="config.targetDirectory">{{ config.targetDirectory }}</strong>
+        </div>
+        <div class="side-version mono" v-if="health.version">v{{ health.version }}</div>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="mobile-top">
+        <button class="brand" @click="switchView('board')">
+          <span class="brand-mark"><UiIcon name="camera"/></span>
+          <span class="brand-text"><strong>松下同步</strong><small>LUMIX · FNOS</small></span>
+        </button>
+        <span class="spacer"></span>
+        <button class="icon-btn" :class="{'is-spinning': ui.refreshing}" aria-label="刷新状态" @click="manualRefresh"><UiIcon name="refresh"/></button>
+        <button class="icon-btn" aria-label="同步设置" @click="openSettings"><UiIcon name="settings"/></button>
+      </header>
+
+      <header class="topbar" :class="{'is-scrolled': scrolled}">
+        <div class="topbar-title">
+          <strong>{{ viewTitles[ui.view] || '总览' }}</strong>
+          <small>{{ viewHints[ui.view] }}</small>
+        </div>
+        <span class="topbar-spacer"></span>
+        <div class="topbar-actions">
+          <button class="icon-btn" :class="{'is-spinning': ui.refreshing}" title="刷新状态" aria-label="刷新状态" @click="manualRefresh"><UiIcon name="refresh"/></button>
+          <button class="btn btn-ghost btn-sm" @click="openSettings"><UiIcon name="settings"/>设置</button>
+          <button
+            class="btn btn-primary btn-sm"
+            :class="{'is-busy': task.state === 'running'}"
+            :disabled="task.state === 'running'"
+            @click="startTask()"
+          >
+            <UiIcon :name="task.state === 'running' ? 'refresh' : 'play'"/>
+            <span>{{ task.state === 'running' ? '同步中' : '立即同步' }}</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="stage">
+        <Transition name="view" mode="out-in">
+          <BoardView v-if="ui.view === 'board'" key="board" :config="config" :fs-context="fsContext" :host="host" :pairing="pairing" :task="task"
+            @start-task="startTask" @cancel-task="cancelTask" @open="switchView('connection')" @view="switchView" @edit="openSettings" @open-folder="openTargetFolder"/>
+          <GalleryView v-else-if="ui.view === 'gallery'" key="gallery" :pairing="pairing" :config="config" :task="task"
+            :load-gallery="loadGallery" :thumb-url="thumbUrl" :delete-photos="deleteGalleryPhotos"
+            @start-task="onGallerySync" @open-connection="switchView('connection')" @edit-settings="openSettings"/>
+          <ConnectionView v-else-if="ui.view === 'connection'" key="connection" :pairing="pairing" :config="config"
+            @pair="pairingAction('start')" @cancel="pairingAction('cancel')" @edit="openSettings"/>
+          <ActivityView v-else key="activity" :task="task" :config="config" :host="host" @cancel="cancelTask" @open-folder="openTargetFolder" @start="startTask()"/>
+        </Transition>
+      </main>
     </div>
 
-    <main class="main-stage">
-      <BoardView v-if="ui.view === 'board'" :config="config" :fs-context="fsContext" :host="host" :pairing="pairing" :task="task"
-        @start-task="startTask" @cancel-task="cancelTask" @open="switchView('connection')" @view="switchView" @edit="openSettings" @open-folder="openTargetFolder"/>
-      <GalleryView v-if="ui.view === 'gallery'" :pairing="pairing" :config="config" :task="task"
-        :load-gallery="loadGallery" :thumb-url="thumbUrl" :delete-photos="deleteGalleryPhotos"
-        @start-task="onGallerySync" @open-connection="switchView('connection')" @edit-settings="openSettings"/>
-      <ConnectionView v-if="ui.view === 'connection'" :pairing="pairing" :config="config"
-        @pair="pairingAction('start')" @cancel="pairingAction('cancel')" @edit="openSettings"/>
-      <ActivityView v-if="ui.view === 'activity'" :task="task" :config="config" :host="host" @cancel="cancelTask" @open-folder="openTargetFolder"/>
-    </main>
-
-    <footer class="logbar" @click="switchView('activity')" role="button" tabindex="0" @keydown.enter="switchView('activity')">
-      <span class="log-dot" :class="'st-' + task.state"></span>
-      <span class="mono log-label">{{ task.state === 'running' ? 'LIVE' : 'SESSION' }}</span>
-      <span class="log-msg">{{ error.message || task.lastError || pairing.message }}</span>
-      <span class="mono log-clock">{{ formatClock(task.startedAt) }}</span>
-      <UiIcon name="chevron"/>
-    </footer>
-
     <nav class="mobile-nav" aria-label="移动端导航">
-      <button :class="{active: ui.view === 'board'}" @click="switchView('board')">
-        <span class="mnav-ico"><UiIcon name="grid"/></span>
-        <span>总览</span>
-      </button>
-      <button :class="{active: ui.view === 'gallery'}" @click="switchView('gallery')">
-        <span class="mnav-ico"><UiIcon name="image"/></span>
-        <span>照片</span>
-      </button>
-      <button :class="{active: ui.view === 'connection'}" @click="switchView('connection')">
-        <span class="mnav-ico"><UiIcon name="camera"/></span>
-        <span>连接</span>
-      </button>
-      <button :class="{active: ui.view === 'activity'}" @click="switchView('activity')">
+      <button
+        v-for="item in navItems"
+        :key="item.key"
+        :class="{active: ui.view === item.key}"
+        @click="switchView(item.key)"
+      >
         <span class="mnav-ico">
-          <UiIcon name="activity"/>
-          <i class="mnav-dot" v-if="task.state === 'running'" aria-hidden="true"></i>
+          <UiIcon :name="item.icon"/>
+          <i class="mnav-dot" v-if="item.key === 'activity' && task.state === 'running'" aria-hidden="true"></i>
         </span>
-        <span>记录</span>
+        <span>{{ item.key === 'gallery' ? '照片' : item.key === 'connection' ? '连接' : item.key === 'activity' ? '记录' : item.label }}</span>
       </button>
     </nav>
 
@@ -134,6 +191,16 @@ const App = {
       :busy="task.state === 'running'" :save="saveConfig" :load-fs-context="loadFsContext"
       :list-fs-dir="listFsDir" :create-fs-dir="createFsDir"
       @close="closeSettings" @saved="refresh"/>
+
+    <div class="toasts" aria-live="polite">
+      <TransitionGroup name="toast">
+        <div v-for="t in ui.toasts" :key="t.id" class="toast" :class="t.tone">
+          <UiIcon :name="t.tone === 'ok' ? 'check' : t.tone === 'alert' ? 'alert' : t.tone === 'warn' ? 'alert' : 'info'"/>
+          <span>{{ t.text }}</span>
+          <button class="x" aria-label="关闭提示" @click="dismissToast(t.id)"><UiIcon name="close" :size="13"/></button>
+        </div>
+      </TransitionGroup>
+    </div>
   </div>
 `,
   components: { UiIcon, BoardView, GalleryView, ConnectionView, ActivityView, SettingsModal },
@@ -141,7 +208,23 @@ const App = {
     const { config, fsContext, pairing, task, health, error, setLanguage, loadConfig, loadFsContext, listFsDir, createFsDir, refresh, saveConfig, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, deleteGalleryPhotos } = useLumixApi()
     const host = reactive({ connected: false, theme: 'light', language: '' })
     const appBasePath = basePath()
+    const scrolled = ref(false)
     let disposeHost = null
+
+    const pairingActive = computed(() => ['discovering', 'pairing', 'awaiting_confirmation'].includes(pairing.state))
+    const pairingLabel = computed(() => {
+      if (pairing.paired) return '已配对'
+      if (pairing.state === 'error') return '配对失败'
+      if (pairingActive.value) return '配对中'
+      return '未配对'
+    })
+
+    const manualRefresh = async () => {
+      if (ui.refreshing) return
+      ui.refreshing = true
+      await refresh()
+      setTimeout(() => { ui.refreshing = false }, 500)
+    }
 
     const openTargetFolder = async () => {
       if (!config.targetDirectory) return
@@ -188,6 +271,7 @@ const App = {
     }
     const onPop = () => { ui.view = viewFromLocation() }
     const onKey = (event) => { if (event.key === 'Escape' && ui.modal) closeSettings() }
+    const onScroll = () => { scrolled.value = window.scrollY > 6 }
     let timer = 0
     const scheduleRefresh = () => {
       const fast = ['discovering', 'pairing', 'awaiting_confirmation'].includes(pairing.state) || task.state === 'running'
@@ -199,6 +283,14 @@ const App = {
     onMounted(() => {
       loadConfig().finally(() => loadFsContext())
       refresh().finally(() => scheduleRefresh())
+      // Standalone browsers have no fnOS host: fall back to the OS colour scheme.
+      applyTheme(systemTheme())
+      if (window.matchMedia) {
+        const query = window.matchMedia('(prefers-color-scheme: dark)')
+        const onScheme = (event) => { if (!host.connected) applyTheme(event.matches ? 'dark' : 'light') }
+        if (query.addEventListener) query.addEventListener('change', onScheme)
+        else if (query.addListener) query.addListener(onScheme)
+      }
       initFnosHostIntegration({
         appName: fsContext.appName || 'lumixsync',
         onTheme: (nextTheme) => {
@@ -219,6 +311,8 @@ const App = {
       })
       window.addEventListener('popstate', onPop)
       window.addEventListener('keydown', onKey)
+      window.addEventListener('scroll', onScroll, { passive: true })
+      onScroll()
     })
     onBeforeUnmount(() => {
       clearTimeout(timer)
@@ -229,9 +323,11 @@ const App = {
       }
       window.removeEventListener('popstate', onPop)
       window.removeEventListener('keydown', onKey)
+      window.removeEventListener('scroll', onScroll)
     })
     return {
-      ui, config, fsContext, host, appBasePath, pairing, task, health, error, formatTime, formatClock,
+      ui, config, fsContext, host, appBasePath, pairing, task, health, error, formatTime, formatClock, navItems, viewTitles, viewHints,
+      scrolled, pairingActive, pairingLabel, manualRefresh, dismissToast,
       refresh, saveConfig, loadFsContext, listFsDir, createFsDir, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, deleteGalleryPhotos, onGallerySync, openTargetFolder,
       switchView: pushView,
       openSettings: openSettings,
