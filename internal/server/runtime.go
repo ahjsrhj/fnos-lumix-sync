@@ -31,15 +31,17 @@ func DefaultConfig() Config {
 	return Config{DiscoveryMethod: "manual", SyncType: "photos", Concurrency: 1}
 }
 
+// SyncConcurrency is pinned to 1. Concurrent media downloads made the camera reset
+// connections (measured 3/6 failed at concurrency 3 and 3/5 at concurrency 2), while
+// serial downloads completed 3/3. The setting is no longer user-configurable.
+const SyncConcurrency = 1
+
 func (config Config) Validate() error {
 	if config.DiscoveryMethod != "manual" && config.DiscoveryMethod != "disabled" {
 		return errors.New("discoveryMethod must be manual or disabled until discovery is verified")
 	}
 	if config.SyncType != "photos" && config.SyncType != "photos-and-raw" {
 		return errors.New("syncType must be photos or photos-and-raw")
-	}
-	if config.Concurrency < 1 || config.Concurrency > 8 {
-		return errors.New("concurrency must be between 1 and 8")
 	}
 	if config.CameraAddress != "" {
 		if strings.ContainsAny(config.CameraAddress, " \t\r\n") {
@@ -204,6 +206,7 @@ func (runtime *Runtime) Config() Config {
 }
 
 func (runtime *Runtime) UpdateConfig(config Config) error {
+	config.Concurrency = SyncConcurrency
 	if err := config.Validate(); err != nil {
 		runtime.logs.Warn("config", "配置校验失败", map[string]string{"error": err.Error()})
 		return err

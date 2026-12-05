@@ -93,6 +93,45 @@ func (runtime *Runtime) CancelPairing() bool {
 	return true
 }
 
+// DisconnectCamera drops the in-memory camera session and stops the keep-alive monitor.
+// The camera has no read-only "goodbye" endpoint, so the session is released locally only.
+func (runtime *Runtime) DisconnectCamera() error {
+	runtime.mu.Lock()
+	if runtime.task.State == "running" {
+		runtime.mu.Unlock()
+		runtime.logs.Warn("pairing", "断开连接被拒绝", map[string]string{"taskState": runtime.task.State})
+		return errors.New("cannot disconnect while a sync task is running")
+	}
+	if runtime.camera == nil && runtime.activePairing == nil && runtime.pairCancel == nil && !runtime.pairing.Paired && !runtime.pairing.Connected {
+		runtime.mu.Unlock()
+		return errors.New("no camera connection to disconnect")
+	}
+	runtime.logs.Info("pairing", "用户断开相机连接", map[string]string{"run": strconv.FormatUint(runtime.pairRun, 10)})
+	active := runtime.activePairing
+	runtime.activePairing = nil
+	runtime.camera = nil
+	if runtime.pairCancel != nil {
+		runtime.pairCancel()
+		runtime.pairCancel = nil
+	}
+	if runtime.monitorCancel != nil {
+		runtime.monitorCancel()
+		runtime.monitorCancel = nil
+	}
+	runtime.pairRun++
+	runtime.pairing = PairingStatus{State: "idle", Message: "已断开与相机的连接，可随时重新配对。"}
+	runtime.mu.Unlock()
+
+	if active != nil {
+		go func(p *lumixsync.Pairing) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = p.Cancel(ctx)
+		}(active)
+	}
+	return nil
+}
+
 func (runtime *Runtime) updatePairing(run uint64, status PairingStatus, done bool) {
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()

@@ -133,10 +133,14 @@ export function useLumixApi() {
         method: 'POST',
         headers: { 'X-Requested-With': 'XMLHttpRequest' },
       }))
+      error.message = ''
     } catch (err) {
-      error.message = action === 'cancel' ? '取消配对失败，请稍后重试。' : '启动配对失败，请稍后重试。'
+      if (action === 'cancel') error.message = '取消配对失败，请稍后重试。'
+      else if (action === 'disconnect') error.message = '断开连接失败：请先等待同步任务结束。'
+      else error.message = '启动配对失败，请稍后重试。'
     }
     await refresh()
+    return { ok: !error.message }
   }
 
   async function startTask(options) {

@@ -249,3 +249,46 @@ func TestCancelPairingPreventsStaleUpdates(t *testing.T) {
 		t.Fatalf("stale status: %+v", status)
 	}
 }
+
+func TestDisconnectCameraReleasesSession(t *testing.T) {
+	runtime, _ := NewRuntime("test", "")
+	defer runtime.Close()
+	runtime.monitorCancel = func() {}
+	runtime.camera = &cameraSession{
+		device: lumixsync.Device{Address: "192.168.1.2", UDN: "s9-udn"},
+		token:  "session",
+	}
+	runtime.pairing = PairingStatus{State: "paired", Paired: true, Connected: true, Camera: "DC-S9"}
+	run := runtime.pairRun
+
+	if err := runtime.DisconnectCamera(); err != nil {
+		t.Fatal(err)
+	}
+	status := runtime.PairingStatus()
+	if status.Paired || status.Connected || status.State != "idle" {
+		t.Fatalf("unexpected status after disconnect: %+v", status)
+	}
+	runtime.mu.RLock()
+	camera, monitor, pairRun := runtime.camera, runtime.monitorCancel, runtime.pairRun
+	runtime.mu.RUnlock()
+	if camera != nil || monitor != nil || pairRun == run {
+		t.Fatalf("session was not released: camera=%v monitor=%v run=%d", camera, monitor, pairRun)
+	}
+	if err := runtime.DisconnectCamera(); err == nil {
+		t.Fatal("expected disconnect to fail when nothing is connected")
+	}
+}
+
+func TestDisconnectCameraRejectedWhileTaskRunning(t *testing.T) {
+	runtime, _ := NewRuntime("test", "")
+	defer runtime.Close()
+	runtime.camera = &cameraSession{device: lumixsync.Device{UDN: "s9-udn"}, token: "session"}
+	runtime.pairing = PairingStatus{State: "paired", Paired: true, Connected: true}
+	runtime.task = TaskStatus{State: "running"}
+	if err := runtime.DisconnectCamera(); err == nil {
+		t.Fatal("expected disconnect to be rejected while syncing")
+	}
+	if !runtime.PairingStatus().Paired {
+		t.Fatal("camera must stay paired when disconnect is rejected")
+	}
+}

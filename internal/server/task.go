@@ -161,6 +161,8 @@ func friendlyTaskError(err error) string {
 		return "同步失败：无法切换相机到回放模式，请确认相机在线且未处于拍摄中。"
 	case strings.Contains(msg, "media database"):
 		return "同步失败：相机媒体库尚未就绪，请稍后重试。"
+	case strings.Contains(msg, "UPnP 701"):
+		return "同步失败：相机尚未发布图库目录，请确认相机处于回放模式且未在拍摄中，然后重试。"
 	case strings.Contains(msg, "combined RAW/JPEG"):
 		return "同步失败：检测到组合 RAW+JPEG 资源，当前版本尚在适配中。"
 	case errors.Is(err, os.ErrPermission) || strings.Contains(lower, "permission denied") || strings.Contains(lower, "read-only file system"):
@@ -183,18 +185,17 @@ func runCameraTask(ctx context.Context, config Config, camera cameraSession, sta
 	if err != nil {
 		return syncengine.Progress{}, err
 	}
-	stateXML, err := cameraClient.GetState(ctx, camera.token)
-	if err != nil {
+	// Always issue mode=camcmd&value=playmode and wait for media DB readiness, even when the
+	// camera already reports cammode=play: the DLNA ContentDirectory tree is only published
+	// after that command, so skipping it makes Browse fail with UPnP 701 "No such object".
+	if err := cameraClient.EnsurePlaybackReady(ctx, camera.token); err != nil {
 		return syncengine.Progress{}, err
-	}
-	// If the camera is not already in playback mode, switch to playback and wait for media DB readiness.
-	if !strings.Contains(strings.ToLower(stateXML), "<cammode>play</cammode>") {
-		if err := cameraClient.EnsurePlaybackReady(ctx, camera.token); err != nil {
-			return syncengine.Progress{}, err
-		}
 	}
 	gallery, err := lumixsync.NewGalleryClientWithPath(camera.device.DLNAOrigin(), camera.device.ContentDirectory, nil)
 	if err != nil {
+		return syncengine.Progress{}, err
+	}
+	if err := waitGalleryPublished(ctx, cameraClient, gallery, camera.token); err != nil {
 		return syncengine.Progress{}, err
 	}
 	media, err := lumixsync.NewMediaClient(ip.String(), camera.token, nil)
@@ -221,10 +222,12 @@ func runCameraTask(ctx context.Context, config Config, camera cameraSession, sta
 		engineMode = syncengine.ModeSelected
 	}
 	engine, err := syncengine.New(source, store, syncengine.Config{
-		CameraID:    camera.device.UDN,
-		TargetDir:   config.TargetDirectory,
-		PageSize:    24,
-		Concurrency: config.Concurrency,
+		CameraID:  camera.device.UDN,
+		TargetDir: config.TargetDirectory,
+		PageSize:  24,
+		// Pinned to 1: the camera media service resets connections under concurrent
+		// downloads (measured 50% failure at 2-3), while serial transfers succeeded 3/3.
+		Concurrency: 1,
 		Mode:        engineMode,
 		OnProgress:  update,
 	})
@@ -232,4 +235,36 @@ func runCameraTask(ctx context.Context, config Config, camera cameraSession, sta
 		return syncengine.Progress{}, err
 	}
 	return engine.Sync(ctx)
+}
+
+// waitGalleryPublished probes the root container until the camera publishes its
+// ContentDirectory tree. The tree can appear shortly after the media DB reports
+// ready, so UPnP 701 "No such object" is retried after re-issuing playmode.
+func waitGalleryPublished(ctx context.Context, cameraClient *lumixsync.Client, gallery *lumixsync.GalleryClient, token string) error {
+	const maxAttempts = 5
+	delay := time.Second
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		_, err := gallery.Browse(ctx, "0", 0, 1)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		var upnpErr *lumixsync.UPnPError
+		if !errors.As(err, &upnpErr) || upnpErr.Code != 701 {
+			return err
+		}
+		if attempt+1 >= maxAttempts {
+			break
+		}
+		if prepErr := cameraClient.EnsurePlaybackReady(ctx, token); prepErr != nil {
+			return prepErr
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+	return lastErr
 }

@@ -4,6 +4,7 @@ import UiIcon from '../icons.js'
 import { pushToast } from '../core.js'
 
 const MAX_ENTRIES = 4000
+const MAX_RENDERED = 500
 const LEVELS = [
   { key: '', label: '全部' },
   { key: 'debug', label: '调试' },
@@ -37,6 +38,16 @@ function clockOf(iso) {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`
 }
 
+// Precompute the searchable text and field list once per entry so filtering and
+// rendering never re-walk the fields map on every keystroke or incoming frame.
+function prepareEntry(entry) {
+  const fields = entry.fields ? Object.entries(entry.fields) : []
+  const fieldText = fields.length ? fields.map(([key, value]) => `${key}=${value}`).join(' ') : ''
+  entry._fields = fields
+  entry._search = `${entry.message || ''} ${entry.scope || ''} ${fieldText}`.toLowerCase()
+  return entry
+}
+
 export default {
   name: 'LogsView',
   components: { UiIcon },
@@ -59,23 +70,35 @@ export default {
     const loadError = ref('')
     const scroller = ref(null)
     const lastSeq = ref(0)
+    const knownSeq = new Set()
     let source = null
     let pollTimer = 0
 
     const filtered = computed(() => {
       const min = level.value ? (LEVEL_RANK[level.value] ?? 1) : -1
       const needle = keyword.value.trim().toLowerCase()
-      return entries.value.filter((entry) => {
-        if (min >= 0 && (LEVEL_RANK[entry.level] ?? 1) < min) return false
-        if (scope.value && String(entry.scope || '').toLowerCase() !== scope.value) return false
-        if (!needle) return true
-        const haystack = [
-          entry.message,
-          entry.scope,
-          entry.fields ? Object.entries(entry.fields).map(([key, value]) => `${key}=${value}`).join(' ') : '',
-        ].join(' ').toLowerCase()
-        return haystack.includes(needle)
-      })
+      const matched = []
+      for (const entry of entries.value) {
+        if (min >= 0 && (LEVEL_RANK[entry.level] ?? 1) < min) continue
+        if (scope.value && String(entry.scope || '').toLowerCase() !== scope.value) continue
+        if (needle && !entry._search.includes(needle)) continue
+        matched.push(entry)
+      }
+      // Only the newest rows are rendered; the full set stays searchable and copyable.
+      return matched.length > MAX_RENDERED ? matched.slice(matched.length - MAX_RENDERED) : matched
+    })
+
+    const matchedCount = computed(() => {
+      const min = level.value ? (LEVEL_RANK[level.value] ?? 1) : -1
+      const needle = keyword.value.trim().toLowerCase()
+      let total = 0
+      for (const entry of entries.value) {
+        if (min >= 0 && (LEVEL_RANK[entry.level] ?? 1) < min) continue
+        if (scope.value && String(entry.scope || '').toLowerCase() !== scope.value) continue
+        if (needle && !entry._search.includes(needle)) continue
+        total++
+      }
+      return total
     })
 
     const counts = computed(() => {
@@ -93,18 +116,18 @@ export default {
     const append = (incoming) => {
       if (!incoming) return
       const list = Array.isArray(incoming) ? incoming : [incoming]
-      const known = new Set(entries.value.map((entry) => entry.seq))
       let changed = false
       for (const entry of list) {
-        if (!entry || known.has(entry.seq)) continue
-        known.add(entry.seq)
-        entries.value.push(entry)
+        if (!entry || knownSeq.has(entry.seq)) continue
+        knownSeq.add(entry.seq)
+        entries.value.push(prepareEntry(entry))
         lastSeq.value = Math.max(lastSeq.value, entry.seq || 0)
         changed = true
       }
       if (!changed) return
       if (entries.value.length > MAX_ENTRIES) {
-        entries.value.splice(0, entries.value.length - MAX_ENTRIES)
+        const dropped = entries.value.splice(0, entries.value.length - MAX_ENTRIES)
+        for (const entry of dropped) knownSeq.delete(entry.seq)
       }
       if (autoScroll.value) scrollToBottom()
     }
@@ -147,6 +170,7 @@ export default {
 
     const reload = async () => {
       entries.value = []
+      knownSeq.clear()
       lastSeq.value = 0
       expanded.value = {}
       await fetchSnapshot()
@@ -157,6 +181,7 @@ export default {
       try {
         await props.clearLogs()
         entries.value = []
+        knownSeq.clear()
         lastSeq.value = 0
         expanded.value = {}
         testResult.value = null
@@ -183,28 +208,37 @@ export default {
       }
     }
 
+    const renderLine = (entry) => {
+      const fields = entry._fields && entry._fields.length
+        ? ' ' + entry._fields.map(([key, value]) => `${key}=${value}`).join(' ')
+        : ''
+      return `${clockOf(entry.time)} [${String(entry.level || '').toUpperCase()}] [${entry.scope || '-'}] ${entry.message}${fields}`
+    }
+
+    // Copy and download cover every matching entry, not just the rendered window.
+    const matchingEntries = () => {
+      const min = level.value ? (LEVEL_RANK[level.value] ?? 1) : -1
+      const needle = keyword.value.trim().toLowerCase()
+      return entries.value.filter((entry) => {
+        if (min >= 0 && (LEVEL_RANK[entry.level] ?? 1) < min) return false
+        if (scope.value && String(entry.scope || '').toLowerCase() !== scope.value) return false
+        return !needle || entry._search.includes(needle)
+      })
+    }
+
     const copyAll = async () => {
-      const text = filtered.value.map((entry) => {
-        const fields = entry.fields
-          ? ' ' + Object.entries(entry.fields).map(([key, value]) => `${key}=${value}`).join(' ')
-          : ''
-        return `${clockOf(entry.time)} [${String(entry.level || '').toUpperCase()}] [${entry.scope || '-'}] ${entry.message}${fields}`
-      }).join('\n')
+      const matched = matchingEntries()
+      const text = matched.map(renderLine).join('\n')
       try {
         await navigator.clipboard.writeText(text)
-        pushToast(`已复制 ${filtered.value.length} 行日志`, 'ok')
+        pushToast(`已复制 ${matched.length} 行日志`, 'ok')
       } catch (err) {
         pushToast('复制失败，请手动选择文本', 'warn')
       }
     }
 
     const download = () => {
-      const text = filtered.value.map((entry) => {
-        const fields = entry.fields
-          ? ' ' + Object.entries(entry.fields).map(([key, value]) => `${key}=${value}`).join(' ')
-          : ''
-        return `${entry.time} [${String(entry.level || '').toUpperCase()}] [${entry.scope || '-'}] ${entry.message}${fields}`
-      }).join('\n')
+      const text = matchingEntries().map(renderLine).join('\n')
       const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
@@ -217,7 +251,7 @@ export default {
     }
 
     const toggle = (seq) => { expanded.value = { ...expanded.value, [seq]: !expanded.value[seq] } }
-    const fieldEntries = (entry) => (entry.fields ? Object.entries(entry.fields) : [])
+    const fieldEntries = (entry) => entry._fields || []
 
     onMounted(async () => {
       await fetchSnapshot()
@@ -226,7 +260,7 @@ export default {
     onBeforeUnmount(stopStream)
 
     return {
-      entries, filtered, counts, level, scope, keyword, streaming, autoScroll, expanded, testing, testResult, loadError,
+      entries, filtered, counts, matchedCount, level, scope, keyword, streaming, autoScroll, expanded, testing, testResult, loadError,
       scroller, LEVELS, SCOPES, LEVEL_TAG, LEVEL_TONE, MAX_ENTRIES,
       clockOf, fieldEntries, toggle, reload, clear, runTest, copyAll, download, fetchSnapshot,
     }
@@ -288,7 +322,7 @@ export default {
     </select>
     <input class="log-search" type="search" v-model="keyword" placeholder="搜索关键字，如 timeout / refused / HTTP 403" aria-label="搜索日志">
     <label class="log-check"><input type="checkbox" v-model="autoScroll">自动滚动</label>
-    <span class="log-count mono">{{ filtered.length }} / {{ entries.length }}</span>
+    <span class="log-count mono">{{ matchedCount }} / {{ entries.length }}</span>
   </div>
 
   <p class="notice tone-alert" v-if="loadError"><UiIcon name="alert"/><span>{{ loadError }}</span></p>
@@ -305,6 +339,9 @@ export default {
         <strong>暂无日志</strong>
         <p>点击「运行连接诊断」或前往「相机连接」启动配对，这里会实时显示每一步的详细过程。</p>
       </div>
+      <p v-else-if="matchedCount > filtered.length" class="log-window-note">
+        仅显示最新 {{ filtered.length }} 条，共匹配 {{ matchedCount }} 条；「复制」和「下载」包含全部匹配项。
+      </p>
       <div
         v-for="entry in filtered"
         :key="entry.seq"

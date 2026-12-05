@@ -415,7 +415,7 @@ func (e *Engine) syncItem(ctx context.Context, item MediaItem, local *localSnaps
 			_ = e.store.Put(record)
 			e.releasePath(record.TargetPath)
 			return syncFailed
-		case <-time.After(e.config.RetryBackoff):
+		case <-time.After(e.retryDelay(attempt)):
 		}
 	}
 	completed := time.Now().UTC()
@@ -429,6 +429,29 @@ func (e *Engine) syncItem(ctx context.Context, item MediaItem, local *localSnaps
 	}
 	e.releasePath(record.TargetPath)
 	return syncCompleted
+}
+
+// retryDelay grows the wait between download attempts exponentially so an overloaded
+// camera gets room to recover instead of being hammered at a fixed interval.
+func (e *Engine) retryDelay(attempt int) time.Duration {
+	const maxBackoff = 30 * time.Second
+	delay := e.config.RetryBackoff
+	if delay <= 0 {
+		delay = 250 * time.Millisecond
+	}
+	if attempt < 1 {
+		attempt = 1
+	}
+	for step := 1; step < attempt; step++ {
+		if delay >= maxBackoff {
+			return maxBackoff
+		}
+		delay *= 2
+	}
+	if delay > maxBackoff {
+		return maxBackoff
+	}
+	return delay
 }
 
 func DeduplicationKey(cameraID string, item MediaItem) string {

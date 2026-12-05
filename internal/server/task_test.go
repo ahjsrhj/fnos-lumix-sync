@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -139,5 +140,49 @@ func TestFailedConfigSaveKeepsPreviousConfig(t *testing.T) {
 	}
 	if runtime.Config() != previous {
 		t.Fatal("failed save changed active configuration")
+	}
+}
+
+func TestFriendlyTaskErrorExplainsUPnP701(t *testing.T) {
+	message := friendlyTaskError(&lumixsync.UPnPError{HTTPStatus: 500, Code: 701, Description: "No such object"})
+	if !strings.Contains(message, "图库目录") || !strings.Contains(message, "回放模式") {
+		t.Fatalf("unhelpful UPnP 701 message: %s", message)
+	}
+}
+
+func TestWaitGalleryPublishedRetriesUntilTreeAppears(t *testing.T) {
+	var browseCalls, playmodeCalls int
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/cam.cgi" {
+			playmodeCalls++
+			if strings.Contains(request.URL.RawQuery, "get_content_info") {
+				fmt.Fprint(response, `<?xml version="1.0"?><camrply><result>ok</result><total_content_number>1</total_content_number><current_position>0</current_position></camrply>`)
+				return
+			}
+			fmt.Fprint(response, `<?xml version="1.0"?><camrply><result>ok</result></camrply>`)
+			return
+		}
+		browseCalls++
+		if browseCalls < 3 {
+			response.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(response, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>701</errorCode><errorDescription>No such object</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>`)
+			return
+		}
+		fmt.Fprint(response, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:BrowseResponse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1"><Result>&lt;DIDL-Lite&gt;&lt;item id="1"/&gt;&lt;/DIDL-Lite&gt;</Result><NumberReturned>1</NumberReturned><TotalMatches>1</TotalMatches></u:BrowseResponse></s:Body></s:Envelope>`)
+	}))
+	defer server.Close()
+	cameraClient, err := lumixsync.NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gallery, err := lumixsync.NewGalleryClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := waitGalleryPublished(context.Background(), cameraClient, gallery, "session"); err != nil {
+		t.Fatalf("expected eventual success, got %v", err)
+	}
+	if browseCalls != 3 || playmodeCalls == 0 {
+		t.Fatalf("unexpected retry behaviour: browse=%d playmode=%d", browseCalls, playmodeCalls)
 	}
 }

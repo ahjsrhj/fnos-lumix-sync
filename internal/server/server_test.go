@@ -126,7 +126,7 @@ func TestConfigAndDiagnostics(t *testing.T) {
 		t.Fatal(err)
 	}
 	handler := HandlerWithRuntime("test-version", runtime)
-	request := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(`{"cameraAddress":"192.168.54.1","discoveryMethod":"manual","targetDirectory":"/volume1/photos","syncType":"photos-and-raw","concurrency":2}`))
+	request := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(`{"cameraAddress":"192.168.54.1","discoveryMethod":"manual","targetDirectory":"/volume1/photos","syncType":"photos-and-raw","concurrency":4}`))
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
@@ -134,7 +134,8 @@ func TestConfigAndDiagnostics(t *testing.T) {
 		t.Fatalf("update config: %d %s", response.Code, response.Body.String())
 	}
 	var config Config
-	if err := json.Unmarshal(response.Body.Bytes(), &config); err != nil || config.CameraAddress != "192.168.54.1" || config.Concurrency != 2 {
+	// Concurrency is pinned server-side, so any requested value is forced back to 1.
+	if err := json.Unmarshal(response.Body.Bytes(), &config); err != nil || config.CameraAddress != "192.168.54.1" || config.Concurrency != 1 {
 		t.Fatalf("config response: %+v %v", config, err)
 	}
 	response = httptest.NewRecorder()
@@ -143,7 +144,7 @@ func TestConfigAndDiagnostics(t *testing.T) {
 		t.Fatalf("diagnostics leaked data: %d %s", response.Code, response.Body.String())
 	}
 	response = httptest.NewRecorder()
-	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/app/lumixsync/api/config", bytes.NewBufferString(`{"concurrency":99}`)))
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/app/lumixsync/api/config", bytes.NewBufferString(`{"discoveryMethod":"bogus"}`)))
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("invalid config status: %d", response.Code)
 	}

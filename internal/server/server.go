@@ -68,6 +68,11 @@ func HandlerWithBasePath(version string, runtime *Runtime, defaultBasePath strin
 					}
 				case "cancel":
 					runtime.CancelPairing()
+				case "disconnect":
+					if err := runtime.DisconnectCamera(); err != nil {
+						http.Error(response, err.Error(), http.StatusConflict)
+						return
+					}
 				default:
 					http.Error(response, "unknown pairing action", http.StatusBadRequest)
 					return

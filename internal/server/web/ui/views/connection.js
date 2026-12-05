@@ -7,9 +7,10 @@ export default {
   name: 'ConnectionView',
   components: { UiIcon },
   props: { pairing: Object, config: Object },
-  emits: ['edit', 'pair', 'cancel', 'logs'],
+  emits: ['edit', 'pair', 'cancel', 'disconnect', 'logs'],
   setup(props) {
     const active = computed(() => ['discovering', 'pairing', 'awaiting_confirmation'].includes(props.pairing.state))
+    const connected = computed(() => Boolean(props.pairing.paired || props.pairing.connected))
     const steps = computed(() => {
       const state = props.pairing.state
       const order = ['discovering', 'pairing', 'awaiting_confirmation']
@@ -22,7 +23,7 @@ export default {
       ].map((step, i) => ({ ...step, index: i, current: step.current || (i === index && !props.pairing.paired) }))
     })
     const tone = computed(() => pairingTone(props.pairing))
-    return { active, steps, tone, pairingLabel }
+    return { active, connected, steps, tone, pairingLabel }
   },
   template: `
 <section class="page">
@@ -94,7 +95,10 @@ export default {
 
         <div class="hero-actions" style="margin-top:14px">
           <button v-if="active" class="btn btn-danger btn-lg btn-block" @click="$emit('cancel')"><UiIcon name="stop"/>取消配对</button>
-          <button v-else class="btn btn-primary btn-lg btn-block" @click="$emit('pair')"><UiIcon name="connect"/>{{ pairing.paired ? '重新配对' : '启动配对' }}</button>
+          <template v-else>
+            <button v-if="connected" class="btn btn-danger-ghost btn-lg btn-block" @click="$emit('disconnect')"><UiIcon name="disconnect"/>断开连接</button>
+            <button class="btn btn-primary btn-lg btn-block" @click="$emit('pair')"><UiIcon name="connect"/>{{ pairing.paired ? '重新配对' : '启动配对' }}</button>
+          </template>
         </div>
       </div>
     </aside>

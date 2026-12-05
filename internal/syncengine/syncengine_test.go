@@ -478,3 +478,57 @@ func TestStoreDeletePersistsRemoval(t *testing.T) {
 		t.Fatalf("expected 1 record after reload, got %d", len(reloaded.List()))
 	}
 }
+
+func TestRetryDelayGrowsExponentiallyAndCaps(t *testing.T) {
+	engine, err := New(&fakeSource{}, nil, Config{CameraID: "cam", TargetDir: "/tmp", RetryBackoff: time.Second})
+	if err == nil {
+		t.Fatal("expected error for nil store")
+	}
+	_ = engine
+	root := t.TempDir()
+	store, err := OpenStore(filepath.Join(root, "state", "sync.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err = New(&fakeSource{}, store, Config{CameraID: "cam", TargetDir: filepath.Join(root, "photos"), RetryBackoff: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := engine.retryDelay(1); got != time.Second {
+		t.Fatalf("attempt 1: got %v want 1s", got)
+	}
+	if got := engine.retryDelay(2); got != 2*time.Second {
+		t.Fatalf("attempt 2: got %v want 2s", got)
+	}
+	if got := engine.retryDelay(3); got != 4*time.Second {
+		t.Fatalf("attempt 3: got %v want 4s", got)
+	}
+	if got := engine.retryDelay(4); got != 8*time.Second {
+		t.Fatalf("attempt 4: got %v want 8s", got)
+	}
+	// Must never exceed the 30s ceiling, no matter how many attempts are configured.
+	if got := engine.retryDelay(20); got != 30*time.Second {
+		t.Fatalf("attempt 20: got %v want 30s cap", got)
+	}
+	if got := engine.retryDelay(0); got != time.Second {
+		t.Fatalf("attempt 0 should clamp to first delay, got %v", got)
+	}
+}
+
+func TestRetryDelayDefaultsWhenUnset(t *testing.T) {
+	root := t.TempDir()
+	store, err := OpenStore(filepath.Join(root, "state", "sync.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := New(&fakeSource{}, store, Config{CameraID: "cam", TargetDir: filepath.Join(root, "photos")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := engine.retryDelay(1); got != 250*time.Millisecond {
+		t.Fatalf("default first delay: got %v want 250ms", got)
+	}
+	if got := engine.retryDelay(2); got != 500*time.Millisecond {
+		t.Fatalf("default second delay: got %v want 500ms", got)
+	}
+}

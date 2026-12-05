@@ -1,6 +1,6 @@
 // Vue is loaded globally by index.html.
 const { createApp, reactive, ref, computed, watch, onMounted, onBeforeUnmount } = window.Vue
-import { shared as ui, formatTime, formatClock, dismissToast } from './core.js'
+import { shared as ui, formatTime, formatClock, dismissToast, pushToast } from './core.js'
 import { useLumixApi } from './api.js'
 import { initFnosHostIntegration, setHostTitle, setHostExitTips, openInFileManager } from './trim.js'
 import UiIcon from './icons.js'
@@ -169,7 +169,7 @@ const App = {
             :load-gallery="loadGallery" :thumb-url="thumbUrl" :delete-photos="deleteGalleryPhotos"
             @start-task="onGallerySync" @open-connection="switchView('connection')" @edit-settings="openSettings"/>
           <ConnectionView v-else-if="ui.view === 'connection'" key="connection" :pairing="pairing" :config="config"
-            @pair="pairingAction('start')" @cancel="pairingAction('cancel')" @edit="openSettings" @logs="switchView('logs')"/>
+            @pair="pairingAction('start')" @cancel="pairingAction('cancel')" @disconnect="onDisconnect" @edit="openSettings" @logs="switchView('logs')"/>
           <LogsView v-else-if="ui.view === 'logs'" key="logs" :load-logs="loadLogs" :stream-url="logStreamUrl"
             :clear-logs="clearLogs" :run-connection-test="runConnectionTest"/>
           <ActivityView v-else key="activity" :task="task" :config="config" :host="host" @cancel="cancelTask" @open-folder="openTargetFolder" @start="startTask()"/>
@@ -264,6 +264,10 @@ const App = {
       await startTask(options)
       if (!error.message) pushView('activity')
     }
+    const onDisconnect = async () => {
+      const result = await pairingAction('disconnect')
+      pushToast(result && result.ok ? '已断开与相机的连接' : (error.message || '断开连接失败'), result && result.ok ? 'ok' : 'alert')
+    }
     ui.view = viewFromLocation()
     if (ui.view === 'settings') { pushView('board'); ui.modal = 'settings' }
     const closeSettings = () => {
@@ -334,6 +338,7 @@ const App = {
       ui, config, fsContext, host, appBasePath, pairing, task, health, error, formatTime, formatClock, navItems, viewTitles, viewHints,
       scrolled, pairingActive, pairingLabel, manualRefresh, dismissToast,
       refresh, saveConfig, loadFsContext, listFsDir, createFsDir, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, deleteGalleryPhotos, loadLogs, logStreamUrl, clearLogs, runConnectionTest, onGallerySync, openTargetFolder,
+      onDisconnect,
       switchView: pushView,
       openSettings: openSettings,
       closeSettings: closeSettings,

@@ -195,7 +195,7 @@ export default {
         discoveryMethod: draft.value.discoveryMethod,
         targetDirectory: targetPath.value,
         syncType: draft.value.syncType,
-        concurrency: Number(draft.value.concurrency),
+        concurrency: 1,
       })
       saving.value = false
       if (result.ok) {
@@ -326,12 +326,10 @@ export default {
       </div>
 
       <div class="field">
-        <span class="field-label">并发下载<em>1 – 8 路</em></span>
+        <span class="field-label">并发下载<em>固定 1 路</em></span>
         <div class="stepper">
-          <button type="button" aria-label="减少并发" @click="draft.concurrency = Math.max(1, Number(draft.concurrency) - 1)"><UiIcon name="minus"/></button>
-          <strong>{{ draft.concurrency }}</strong>
-          <button type="button" aria-label="增加并发" @click="draft.concurrency = Math.min(8, Number(draft.concurrency) + 1)"><UiIcon name="plus"/></button>
-          <span class="field-hint" style="margin:0">局域网内建议 1–2 路，过高可能拖慢相机。</span>
+          <strong>1</strong>
+          <span class="field-hint" style="margin:0">实机测试并发 2–3 路时相机会重置连接并丢一半文件，故固定串行下载。</span>
         </div>
       </div>
 
