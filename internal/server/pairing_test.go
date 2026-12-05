@@ -119,6 +119,33 @@ func TestPairingWorkflowReusesKeyAndMonitorsConnection(t *testing.T) {
 	t.Fatalf("connection monitor did not detect camera disconnect: %+v", runtime.PairingStatus())
 }
 
+func TestMonitorKeepsHeartbeatDuringSync(t *testing.T) {
+	var calls int32
+	camera := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+	}))
+	defer camera.Close()
+
+	runtime, _ := NewRuntime("test", filepath.Join(t.TempDir(), "config.json"))
+	defer runtime.Close()
+	runtime.monitorInterval = 10 * time.Millisecond
+	client, err := lumixsync.NewClient(camera.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.mu.Lock()
+	runtime.task.State = "running"
+	runtime.mu.Unlock()
+	checkCtx, checkCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	runtime.monitorConnection(checkCtx, runtime.pairRun, client, "session")
+	checkCancel()
+	if got := atomic.LoadInt32(&calls); got == 0 {
+		t.Fatal("heartbeat stopped while sync was running")
+	}
+}
+
 func TestPairingManualAddressBypassesSSDP(t *testing.T) {
 	camera := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {

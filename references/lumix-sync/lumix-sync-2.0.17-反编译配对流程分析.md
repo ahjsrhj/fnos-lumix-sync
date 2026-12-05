@@ -198,7 +198,7 @@ strings /tmp/lumix-sync-apktool/lib/arm64-v8a/libdlnaCore.so | grep -iE "M-SEARC
 | 6 | `ok_under_research_no_msg` 密钥复用 | 每次收到 `pending` 置 `pairing = nil` 反复请求 `req_acc_g` | 与官方一致，单次 `req_acc_g` 后全程复用同一组加密参数轮询（`internal/server/pairing.go`） |
 | 7 | 状态码细分与 4 字段旧机型 | 大小写敏感、错误统一笼统、4 字段无 session 会报错 | 全部忽略大小写；细分 `ErrUserRefused` / `ErrOthersRequesting` / `ErrPairingRejected`；兼容 5 字段、4 字段（无 session）及 2 字段响应（`internal/lumixsync/pairing.go`、`internal/server/pairing.go`） |
 | 8 | 取消配对 `req_acc_can` 与前端按钮 | 取消仅终止 context，未发 `req_acc_can`，前端无取消按钮 | 新增 `Pairing.Cancel()` 发送 `req_acc_can` 关闭相机确认框；前端连接页接入「取消配对」与 1s 快速状态轮询（`internal/lumixsync/pairing.go`、`internal/server/pairing.go`、`internal/server/web/ui/views/connection.js`、`internal/server/web/ui/app.js`） |
-| 9 | 配对后只读保活监测 | 配对后 `Connected` 恒为 `false`，无保活心跳 | 新增只读 `mode=getstate` 心跳（每 5s，同步期间避让，连续失败 3 次标记断线），退出时清理协程（`internal/server/pairing.go`、`internal/server/runtime.go`、`cmd/server/main.go`） |
+| 9 | 配对后只读保活监测 | 配对后 `Connected` 恒为 `false`，无保活心跳 | 新增只读 `mode=getstate` 心跳（每 3s，同步期间持续保活，连续失败 3 次标记断线），退出时清理协程（`internal/server/pairing.go`、`internal/server/runtime.go`、`cmd/server/main.go`） |
 
 ---
 

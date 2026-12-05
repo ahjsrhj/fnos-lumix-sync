@@ -16,6 +16,7 @@ import (
 type fakeSource struct {
 	items    []MediaItem
 	payloads map[string][]byte
+	failures map[string]int
 	mu       sync.Mutex
 	calls    map[string]int
 }
@@ -33,6 +34,10 @@ func (source *fakeSource) OpenMedia(ctx context.Context, item MediaItem) (io.Rea
 	source.mu.Lock()
 	defer source.mu.Unlock()
 	source.calls[item.ImageID]++
+	if source.failures[item.ImageID] > 0 {
+		source.failures[item.ImageID]--
+		return nil, errors.New("transient media failure")
+	}
 	payload, ok := source.payloads[item.ImageID]
 	if !ok {
 		return nil, errors.New("missing payload")
@@ -41,6 +46,10 @@ func (source *fakeSource) OpenMedia(ctx context.Context, item MediaItem) (io.Rea
 }
 
 func newEngineFixture(t *testing.T, items []MediaItem, payloads map[string][]byte) (*Engine, *Store, string, *fakeSource) {
+	return newEngineFixtureWithConcurrency(t, items, payloads, 2)
+}
+
+func newEngineFixtureWithConcurrency(t *testing.T, items []MediaItem, payloads map[string][]byte, concurrency int) (*Engine, *Store, string, *fakeSource) {
 	t.Helper()
 	root := t.TempDir()
 	store, err := OpenStore(filepath.Join(root, "state", "sync.json"))
@@ -48,11 +57,20 @@ func newEngineFixture(t *testing.T, items []MediaItem, payloads map[string][]byt
 		t.Fatal(err)
 	}
 	source := &fakeSource{items: items, payloads: payloads, calls: make(map[string]int)}
-	engine, err := New(source, store, Config{CameraID: "camera-1", TargetDir: filepath.Join(root, "photos"), Concurrency: 2, MaxAttempts: 2, RetryBackoff: time.Millisecond})
+	engine, err := New(source, store, Config{CameraID: "camera-1", TargetDir: filepath.Join(root, "photos"), Concurrency: concurrency, MaxAttempts: 2, RetryBackoff: time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return engine, store, root, source
+}
+
+func requireItemFailure(t *testing.T, err error) *ItemFailure {
+	t.Helper()
+	var failure *ItemFailure
+	if !errors.As(err, &failure) {
+		t.Fatalf("expected item failure, got %v", err)
+	}
+	return failure
 }
 
 func TestSyncIsIdempotentAndPersistsState(t *testing.T) {
@@ -102,7 +120,8 @@ func TestSyncRejectsUnsafeNameAndRecordsFailure(t *testing.T) {
 	items := []MediaItem{{ImageID: "bad", OriginalFileName: "../escape.jpg", Size: 1}}
 	engine, store, root, _ := newEngineFixture(t, items, map[string][]byte{"bad": []byte("x")})
 	progress, err := engine.Sync(context.Background())
-	if err != nil || progress.Failed != 1 {
+	failure := requireItemFailure(t, err)
+	if failure.FileName != "../escape.jpg" || failure.Attempts != 0 || progress.Failed != 1 {
 		t.Fatalf("unsafe sync: %+v %v", progress, err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "escape.jpg")); !os.IsNotExist(err) {
@@ -118,7 +137,8 @@ func TestSyncRejectsPartialPayloadAndLeavesNoPartFile(t *testing.T) {
 	items := []MediaItem{{ImageID: "short", OriginalFileName: "short.jpg", Size: 5}}
 	engine, store, root, source := newEngineFixture(t, items, map[string][]byte{"short": []byte("abc")})
 	progress, err := engine.Sync(context.Background())
-	if err != nil || progress.Failed != 1 || source.calls["short"] != 2 {
+	failure := requireItemFailure(t, err)
+	if failure.Attempts != 2 || progress.Failed != 1 || source.calls["short"] != 2 {
 		t.Fatalf("partial sync: %+v %v calls=%v", progress, err, source.calls)
 	}
 	matches, err := filepath.Glob(filepath.Join(root, "photos", ".lumix-*.part"))
@@ -127,6 +147,81 @@ func TestSyncRejectsPartialPayloadAndLeavesNoPartFile(t *testing.T) {
 	}
 	if records := store.List(); len(records) != 1 || records[0].LastError == "" {
 		t.Fatalf("failure details missing: %+v", records)
+	}
+}
+
+func TestSyncRetriesCurrentItemOnceThenStops(t *testing.T) {
+	items := []MediaItem{
+		{ImageID: "bad", OriginalFileName: "bad.jpg", Size: 5},
+		{ImageID: "next", OriginalFileName: "next.jpg", Size: 3},
+	}
+	engine, _, root, source := newEngineFixtureWithConcurrency(t, items, map[string][]byte{
+		"bad":  []byte("abc"),
+		"next": []byte("ok!"),
+	}, 1)
+	progress, err := engine.Sync(context.Background())
+	failure := requireItemFailure(t, err)
+	if failure.FileName != "bad.jpg" || failure.Attempts != 2 {
+		t.Fatalf("unexpected failure: %+v", failure)
+	}
+	if progress.Completed != 0 || progress.Failed != 1 || source.calls["bad"] != 2 || source.calls["next"] != 0 {
+		t.Fatalf("sync did not stop after failed item: %+v calls=%v", progress, source.calls)
+	}
+	if _, err := os.Stat(filepath.Join(root, "photos", "next.jpg")); !os.IsNotExist(err) {
+		t.Fatalf("next file was processed after failure: %v", err)
+	}
+}
+
+func TestSyncRetriesCurrentItemAndContinuesAfterRecovery(t *testing.T) {
+	items := []MediaItem{
+		{ImageID: "one", OriginalFileName: "one.jpg", Size: 3},
+		{ImageID: "two", OriginalFileName: "two.jpg", Size: 3},
+	}
+	engine, _, _, source := newEngineFixture(t, items, map[string][]byte{
+		"one": []byte("one"),
+		"two": []byte("two"),
+	})
+	var sawRetrying bool
+	engine.config.OnProgress = func(progress Progress) {
+		if progress.Current != nil && progress.Current.FileName == "one.jpg" && progress.Current.State == FileStateRetrying {
+			sawRetrying = true
+		}
+	}
+	source.failures = map[string]int{"one": 1}
+	progress, err := engine.Sync(context.Background())
+	if err != nil || progress.Completed != 2 || progress.Failed != 0 {
+		t.Fatalf("retry recovery failed: %+v %v", progress, err)
+	}
+	if source.calls["one"] != 2 || source.calls["two"] != 1 {
+		t.Fatalf("unexpected retry calls: %v", source.calls)
+	}
+	if !sawRetrying {
+		t.Fatal("retrying state was not reported")
+	}
+}
+
+func TestSyncReportsCurrentFileSpeedAndCompletionEvent(t *testing.T) {
+	items := []MediaItem{{ImageID: "one", OriginalFileName: "one.jpg", Size: 3}}
+	engine, _, _, _ := newEngineFixtureWithConcurrency(t, items, map[string][]byte{"one": []byte("abc")}, 1)
+	var current FileProgress
+	var event FileProgress
+	engine.config.OnProgress = func(progress Progress) {
+		if progress.Current != nil {
+			current = *progress.Current
+		}
+		if progress.Event != nil {
+			event = *progress.Event
+		}
+	}
+	progress, err := engine.Sync(context.Background())
+	if err != nil || progress.Completed != 1 {
+		t.Fatalf("sync failed: %+v %v", progress, err)
+	}
+	if current.FileName != "one.jpg" || current.State != FileStateRunning || current.Size != 3 || current.Transferred != 3 {
+		t.Fatalf("current file progress missing: %+v", current)
+	}
+	if event.FileName != "one.jpg" || event.State != FileStateCompleted || event.Index != 1 || event.Total != 1 || event.Transferred != 3 || event.Speed <= 0 {
+		t.Fatalf("completion event missing: %+v", event)
 	}
 }
 

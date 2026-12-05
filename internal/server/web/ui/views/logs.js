@@ -4,7 +4,7 @@ import UiIcon from '../icons.js'
 import { pushToast } from '../core.js'
 
 const MAX_ENTRIES = 4000
-const MAX_RENDERED = 500
+const PAGE_SIZE = 20
 const LEVELS = [
   { key: '', label: '全部' },
   { key: 'debug', label: '调试' },
@@ -70,9 +70,12 @@ export default {
     const loadError = ref('')
     const scroller = ref(null)
     const lastSeq = ref(0)
+    const hasOlder = ref(false)
+    const loadingOlder = ref(false)
     const knownSeq = new Set()
     let source = null
     let pollTimer = 0
+    let generation = 0
 
     const filtered = computed(() => {
       const min = level.value ? (LEVEL_RANK[level.value] ?? 1) : -1
@@ -84,8 +87,7 @@ export default {
         if (needle && !entry._search.includes(needle)) continue
         matched.push(entry)
       }
-      // Only the newest rows are rendered; the full set stays searchable and copyable.
-      return matched.length > MAX_RENDERED ? matched.slice(matched.length - MAX_RENDERED) : matched
+      return matched
     })
 
     const matchedCount = computed(() => {
@@ -106,7 +108,6 @@ export default {
       for (const entry of entries.value) tally[entry.level] = (tally[entry.level] || 0) + 1
       return tally
     })
-
     const scrollToBottom = async () => {
       await nextTick()
       const node = scroller.value
@@ -128,18 +129,83 @@ export default {
       if (entries.value.length > MAX_ENTRIES) {
         const dropped = entries.value.splice(0, entries.value.length - MAX_ENTRIES)
         for (const entry of dropped) knownSeq.delete(entry.seq)
+        hasOlder.value = false
       }
       if (autoScroll.value) scrollToBottom()
     }
 
-    const fetchSnapshot = async () => {
+    const fetchLatest = async () => {
+      const requestGeneration = generation
       try {
-        const data = await props.loadLogs({ after: lastSeq.value, limit: 1000 })
+        const data = await props.loadLogs({ limit: PAGE_SIZE })
+        if (requestGeneration !== generation) return
+        append(data && data.entries)
+        hasOlder.value = Boolean(data && data.hasMore)
+        loadError.value = ''
+      } catch (err) {
+        if (requestGeneration !== generation) return
+        loadError.value = err && err.message ? err.message : '读取日志失败'
+      }
+    }
+
+    const fetchSnapshot = async () => {
+      const requestGeneration = generation
+      try {
+        const data = await props.loadLogs({ after: lastSeq.value, limit: 500 })
+        if (requestGeneration !== generation) return
         append(data && data.entries)
         loadError.value = ''
       } catch (err) {
+        if (requestGeneration !== generation) return
         loadError.value = err && err.message ? err.message : '读取日志失败'
       }
+    }
+
+    const loadOlder = async () => {
+      if (loadingOlder.value || !hasOlder.value || !entries.value.length) return
+      const oldestSeq = entries.value[0].seq
+      if (!oldestSeq) {
+        hasOlder.value = false
+        return
+      }
+      const requestGeneration = generation
+      loadingOlder.value = true
+      try {
+        const data = await props.loadLogs({ before: oldestSeq, limit: PAGE_SIZE })
+        if (requestGeneration !== generation) return
+        const fresh = []
+        for (const entry of (data && data.entries) || []) {
+          if (!entry || knownSeq.has(entry.seq)) continue
+          knownSeq.add(entry.seq)
+          fresh.push(prepareEntry(entry))
+        }
+        if (!fresh.length) {
+          hasOlder.value = false
+          return
+        }
+        const node = scroller.value
+        const previousHeight = node ? node.scrollHeight : 0
+        const previousTop = node ? node.scrollTop : 0
+        entries.value = fresh.concat(entries.value)
+        hasOlder.value = Boolean(data && data.hasMore)
+        loadError.value = ''
+        await nextTick()
+        if (node) node.scrollTop = node.scrollHeight - (previousHeight - previousTop)
+      } catch (err) {
+        if (requestGeneration !== generation) return
+        loadError.value = err && err.message ? err.message : '加载更早日志失败'
+      } finally {
+        if (requestGeneration === generation) loadingOlder.value = false
+      }
+    }
+
+    const onScroll = () => {
+      const node = scroller.value
+      if (!node) return
+      if (autoScroll.value && node.scrollHeight - node.scrollTop - node.clientHeight > 32) {
+        autoScroll.value = false
+      }
+      if (node.scrollTop <= 48) loadOlder()
     }
 
     const startStream = () => {
@@ -169,24 +235,31 @@ export default {
     }
 
     const reload = async () => {
+      stopStream()
+      generation++
       entries.value = []
       knownSeq.clear()
       lastSeq.value = 0
+      hasOlder.value = false
+      loadingOlder.value = false
       expanded.value = {}
-      await fetchSnapshot()
+      await fetchLatest()
       startStream()
     }
 
     const clear = async () => {
       try {
         await props.clearLogs()
+        generation++
         entries.value = []
         knownSeq.clear()
         lastSeq.value = 0
+        hasOlder.value = false
+        loadingOlder.value = false
         expanded.value = {}
         testResult.value = null
         pushToast('日志已清空', 'ok')
-        await fetchSnapshot()
+        await fetchLatest()
       } catch (err) {
         pushToast('清空日志失败', 'alert')
       }
@@ -215,7 +288,7 @@ export default {
       return `${clockOf(entry.time)} [${String(entry.level || '').toUpperCase()}] [${entry.scope || '-'}] ${entry.message}${fields}`
     }
 
-    // Copy and download cover every matching entry, not just the rendered window.
+    // Copy and download cover every matching entry currently loaded in the paged view.
     const matchingEntries = () => {
       const min = level.value ? (LEVEL_RANK[level.value] ?? 1) : -1
       const needle = keyword.value.trim().toLowerCase()
@@ -254,15 +327,15 @@ export default {
     const fieldEntries = (entry) => entry._fields || []
 
     onMounted(async () => {
-      await fetchSnapshot()
+      await fetchLatest()
       startStream()
     })
     onBeforeUnmount(stopStream)
 
     return {
       entries, filtered, counts, matchedCount, level, scope, keyword, streaming, autoScroll, expanded, testing, testResult, loadError,
-      scroller, LEVELS, SCOPES, LEVEL_TAG, LEVEL_TONE, MAX_ENTRIES,
-      clockOf, fieldEntries, toggle, reload, clear, runTest, copyAll, download, fetchSnapshot,
+      scroller, hasOlder, loadingOlder, LEVELS, SCOPES, LEVEL_TAG, LEVEL_TONE, MAX_ENTRIES, PAGE_SIZE,
+      clockOf, fieldEntries, toggle, reload, clear, runTest, copyAll, download, fetchSnapshot, loadOlder, onScroll,
     }
   },
   template: `
@@ -334,14 +407,17 @@ export default {
       <span class="spacer"></span>
       <span class="mono">{{ streaming ? 'LIVE' : 'POLL' }}</span>
     </div>
-    <div class="terminal-scroll" ref="scroller">
-      <div v-if="!filtered.length" class="log-empty">
-        <strong>暂无日志</strong>
-        <p>点击「运行连接诊断」或前往「相机连接」启动配对，这里会实时显示每一步的详细过程。</p>
+    <div class="terminal-scroll" ref="scroller" @scroll="onScroll">
+      <div class="log-history" v-if="entries.length">
+        <button v-if="hasOlder" class="log-load-more" :disabled="loadingOlder" @click="loadOlder">
+          {{ loadingOlder ? '正在加载更早日志…' : '上翻或点击加载更早的 ' + PAGE_SIZE + ' 条' }}
+        </button>
+        <span v-else class="log-history-end">已加载全部日志</span>
       </div>
-      <p v-else-if="matchedCount > filtered.length" class="log-window-note">
-        仅显示最新 {{ filtered.length }} 条，共匹配 {{ matchedCount }} 条；「复制」和「下载」包含全部匹配项。
-      </p>
+      <div v-if="!filtered.length" class="log-empty">
+        <strong>{{ entries.length ? '没有匹配的日志' : '暂无日志' }}</strong>
+        <p>{{ entries.length ? '调整级别、来源或关键字，或加载更早的日志继续查找。' : '点击「运行连接诊断」或前往「相机连接」启动配对，这里会实时显示每一步的详细过程。' }}</p>
+      </div>
       <div
         v-for="entry in filtered"
         :key="entry.seq"
@@ -366,7 +442,7 @@ export default {
       </div>
     </div>
     <footer class="terminal-foot mono">
-      <span>LUMIX SYNC · DIAGNOSTICS · 最多保留 {{ MAX_ENTRIES }} 条</span>
+      <span>LUMIX SYNC · DIAGNOSTICS · 每页 {{ PAGE_SIZE }} 条，最多保留 {{ MAX_ENTRIES }} 条</span>
       <span>{{ streaming ? 'SSE 实时推送' : '每 2 秒轮询' }}</span>
     </footer>
   </div>

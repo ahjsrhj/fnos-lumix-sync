@@ -71,3 +71,27 @@ func TestHubSnapshotAndSubscribe(t *testing.T) {
 		t.Fatalf("unexpected last seq: %d", hub.LastSeq())
 	}
 }
+
+func TestHubSnapshotBefore(t *testing.T) {
+	hub := NewLogHub(8)
+	for _, message := range []string{"one", "two", "three", "four", "five"} {
+		hub.Info("test", message, nil)
+	}
+
+	latest, hasMore := hub.SnapshotBefore(0, 2)
+	if len(latest) != 2 || latest[0].Message != "four" || latest[1].Message != "five" || !hasMore {
+		t.Fatalf("unexpected latest page: %+v hasMore=%t", latest, hasMore)
+	}
+	older, hasMore := hub.SnapshotBefore(latest[0].Seq, 2)
+	if len(older) != 2 || older[0].Message != "two" || older[1].Message != "three" || !hasMore {
+		t.Fatalf("unexpected older page: %+v hasMore=%t", older, hasMore)
+	}
+	oldest, hasMore := hub.SnapshotBefore(older[0].Seq, 2)
+	if len(oldest) != 1 || oldest[0].Message != "one" || hasMore {
+		t.Fatalf("unexpected oldest page: %+v hasMore=%t", oldest, hasMore)
+	}
+	empty, hasMore := hub.SnapshotBefore(oldest[0].Seq, 2)
+	if len(empty) != 0 || hasMore {
+		t.Fatalf("expected empty page, got %+v hasMore=%t", empty, hasMore)
+	}
+}

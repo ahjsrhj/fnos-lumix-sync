@@ -15,7 +15,9 @@ import (
 
 // handleLogs exposes the in-memory diagnostic log ring buffer.
 //
-//	GET    /api/logs?after=<seq>&limit=<n>&level=<min>&scope=<scope>  snapshot
+//	GET    /api/logs?limit=<n>                                        newest page
+//	GET    /api/logs?before=<seq>&limit=<n>                           older page
+//	GET    /api/logs?after=<seq>&limit=<n>                            entries newer than seq
 //	GET    /api/logs/stream                                            server-sent events
 //	DELETE /api/logs                                                   clear buffer
 func handleLogs(response http.ResponseWriter, request *http.Request, runtime *Runtime) {
@@ -27,13 +29,24 @@ func handleLogs(response http.ResponseWriter, request *http.Request, runtime *Ru
 		}
 		query := request.URL.Query()
 		after, _ := strconv.ParseUint(strings.TrimSpace(query.Get("after")), 10, 64)
+		beforeValue := strings.TrimSpace(query.Get("before"))
+		before, _ := strconv.ParseUint(beforeValue, 10, 64)
 		limit, _ := strconv.Atoi(strings.TrimSpace(query.Get("limit")))
 		if limit <= 0 || limit > 2000 {
 			limit = 500
 		}
 		level := strings.ToLower(strings.TrimSpace(query.Get("level")))
 		scope := strings.ToLower(strings.TrimSpace(query.Get("scope")))
-		entries := runtime.logs.Snapshot(after, limit)
+		var entries []lumixsync.LogEntry
+		hasMore := false
+		switch {
+		case beforeValue != "":
+			entries, hasMore = runtime.logs.SnapshotBefore(before, limit)
+		case after > 0:
+			entries = runtime.logs.Snapshot(after, limit)
+		default:
+			entries, hasMore = runtime.logs.SnapshotBefore(0, limit)
+		}
 		filtered := make([]lumixsync.LogEntry, 0, len(entries))
 		for _, entry := range entries {
 			if level != "" && levelRank(entry.Level) < levelRank(level) {
@@ -48,6 +61,7 @@ func handleLogs(response http.ResponseWriter, request *http.Request, runtime *Ru
 			"entries":    filtered,
 			"lastSeq":    runtime.logs.LastSeq(),
 			"count":      len(filtered),
+			"hasMore":    hasMore,
 			"capacity":   4000,
 			"serverTime": time.Now().UTC(),
 		})

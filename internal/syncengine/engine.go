@@ -55,11 +55,54 @@ type Config struct {
 	OnProgress   func(Progress)
 }
 
+const (
+	FileStateRunning   = "running"
+	FileStateRetrying  = "retrying"
+	FileStateCompleted = "completed"
+	FileStateSkipped   = "skipped"
+	FileStateFailed    = "failed"
+)
+
+// FileProgress describes one media item while it is being transferred and in
+// the final event emitted for that item. Speed is measured in bytes per second.
+type FileProgress struct {
+	FileName    string    `json:"fileName"`
+	State       string    `json:"state"`
+	Index       int       `json:"index"`
+	Total       int       `json:"total"`
+	Size        int64     `json:"size,omitempty"`
+	Transferred int64     `json:"transferred,omitempty"`
+	Speed       int64     `json:"speed,omitempty"`
+	Attempt     int       `json:"attempt,omitempty"`
+	MaxAttempts int       `json:"maxAttempts,omitempty"`
+	UpdatedAt   time.Time `json:"updatedAt,omitempty"`
+}
+
 type Progress struct {
-	Discovered int `json:"discovered"`
-	Completed  int `json:"completed"`
-	Skipped    int `json:"skipped"`
-	Failed     int `json:"failed"`
+	Discovered int           `json:"discovered"`
+	Completed  int           `json:"completed"`
+	Skipped    int           `json:"skipped"`
+	Failed     int           `json:"failed"`
+	Current    *FileProgress `json:"current,omitempty"`
+	Event      *FileProgress `json:"event,omitempty"`
+}
+
+// ItemFailure reports the file that stopped the sync after retries.
+type ItemFailure struct {
+	FileName string
+	Attempts int
+	Cause    error
+}
+
+func (failure *ItemFailure) Error() string {
+	if failure.Attempts > 0 {
+		return fmt.Sprintf("sync stopped after %d attempt(s) for %q", failure.Attempts, failure.FileName)
+	}
+	return fmt.Sprintf("sync stopped while preparing %q", failure.FileName)
+}
+
+func (failure *ItemFailure) Unwrap() error {
+	return failure.Cause
 }
 
 type Engine struct {
@@ -141,7 +184,13 @@ func (e *Engine) Sync(ctx context.Context) (Progress, error) {
 	if e.config.OnProgress != nil {
 		e.config.OnProgress(progress)
 	}
-	jobs := make(chan MediaItem)
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	type syncJob struct {
+		index int
+		item  MediaItem
+	}
+	jobs := make(chan syncJob)
 	var mu sync.Mutex
 	var firstErr error
 	var workers sync.WaitGroup
@@ -149,33 +198,99 @@ func (e *Engine) Sync(ctx context.Context) (Progress, error) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			for item := range jobs {
-				result := e.syncItem(ctx, item, local)
+			for job := range jobs {
+				item := job.item
+				if runCtx.Err() != nil {
+					continue
+				}
+				current := FileProgress{
+					FileName:    item.OriginalFileName,
+					State:       FileStateRunning,
+					Index:       job.index + 1,
+					Total:       progress.Discovered,
+					Size:        item.Size,
+					Attempt:     1,
+					MaxAttempts: e.config.MaxAttempts,
+					UpdatedAt:   time.Now().UTC(),
+				}
+				reportCurrent := func(state string, attempt int, transferred, speed int64) {
+					mu.Lock()
+					current.State = state
+					current.Attempt = attempt
+					current.Transferred = transferred
+					current.Speed = speed
+					current.UpdatedAt = time.Now().UTC()
+					progress.Current = &current
+					if e.config.OnProgress != nil {
+						e.config.OnProgress(progress)
+					}
+					mu.Unlock()
+				}
 				mu.Lock()
+				progress.Current = &current
+				progress.Event = nil
+				if e.config.OnProgress != nil {
+					e.config.OnProgress(progress)
+				}
+				mu.Unlock()
+
+				started := time.Now()
+				result, itemErr := e.syncItem(runCtx, item, local, reportCurrent)
+				mu.Lock()
+				if result == syncFailed && runCtx.Err() != nil {
+					progress.Current = nil
+					progress.Event = nil
+					if e.config.OnProgress != nil {
+						e.config.OnProgress(progress)
+					}
+					mu.Unlock()
+					continue
+				}
+				progress.Current = nil
+				current.UpdatedAt = time.Now().UTC()
 				switch result {
 				case syncCompleted:
 					progress.Completed++
+					current.State = FileStateCompleted
+					current.Transferred = item.Size
+					if elapsed := time.Since(started).Seconds(); elapsed > 0 {
+						current.Speed = int64(float64(item.Size) / elapsed)
+					}
 				case syncSkipped:
 					progress.Skipped++
+					current.State = FileStateSkipped
 				case syncFailed:
 					progress.Failed++
+					current.State = FileStateFailed
+					if firstErr == nil {
+						if itemErr == nil {
+							itemErr = errors.New("sync item failed")
+						}
+						firstErr = itemErr
+					}
 				}
+				event := current
+				progress.Event = &event
 				if e.config.OnProgress != nil {
 					e.config.OnProgress(progress)
+				}
+				progress.Event = nil
+				if result == syncFailed {
+					stop()
 				}
 				mu.Unlock()
 			}
 		}()
 	}
-	for _, item := range items {
-		select {
-		case jobs <- item:
-		case <-ctx.Done():
-			firstErr = ctx.Err()
+sendItems:
+	for index, item := range items {
+		if runCtx.Err() != nil {
 			break
 		}
-		if firstErr != nil {
-			break
+		select {
+		case jobs <- syncJob{index: index, item: item}:
+		case <-runCtx.Done():
+			break sendItems
 		}
 	}
 	close(jobs)
@@ -334,12 +449,15 @@ const (
 	syncFailed
 )
 
-func (e *Engine) syncItem(ctx context.Context, item MediaItem, local *localSnapshot) syncResult {
+func (e *Engine) syncItem(ctx context.Context, item MediaItem, local *localSnapshot, onUpdate func(state string, attempt int, transferred, speed int64)) (syncResult, error) {
+	if onUpdate == nil {
+		onUpdate = func(string, int, int64, int64) {}
+	}
 	key := DeduplicationKey(e.config.CameraID, item)
 	now := time.Now().UTC()
 	record, exists := e.store.Get(key)
 	if exists && record.Status == StatusCompleted && isWithin(e.config.TargetDir, record.TargetPath) && fileMatches(record.TargetPath, item.Size) {
-		return syncSkipped
+		return syncSkipped, nil
 	}
 	if existingPath, ok := local.claimDiskFile(key, item); ok {
 		if !exists {
@@ -357,7 +475,7 @@ func (e *Engine) syncItem(ctx context.Context, item MediaItem, local *localSnaps
 		record.CompletedAt = &now
 		record.UpdatedAt = now
 		_ = e.store.Put(record)
-		return syncSkipped
+		return syncSkipped, nil
 	}
 	if !exists {
 		record = ItemRecord{Key: key, CameraID: e.config.CameraID, DiscoveredAt: now}
@@ -376,25 +494,28 @@ func (e *Engine) syncItem(ctx context.Context, item MediaItem, local *localSnaps
 		record.Status = StatusFailed
 		record.LastError = err.Error()
 		_ = e.store.Put(record)
-		return syncFailed
+		return syncFailed, &ItemFailure{FileName: item.OriginalFileName, Cause: err}
 	}
 	record.TargetPath = path
 	if err := e.store.Put(record); err != nil {
 		e.releasePath(record.TargetPath)
-		return syncFailed
+		return syncFailed, &ItemFailure{FileName: item.OriginalFileName, Cause: err}
 	}
 
 	for attempt := 1; attempt <= e.config.MaxAttempts; attempt++ {
 		record.Attempts++
 		record.UpdatedAt = time.Now().UTC()
 		_ = e.store.Put(record)
+		onUpdate(FileStateRunning, attempt, 0, 0)
 		var stream io.ReadCloser
 		stream, err = e.source.OpenMedia(ctx, item)
 		if err == nil {
 			if stream == nil {
 				err = errors.New("empty media stream")
 			} else {
-				err = writeAtomically(ctx, record.TargetPath, stream, item.Size)
+				err = writeAtomicallyWithProgress(ctx, record.TargetPath, stream, item.Size, func(transferred, speed int64) {
+					onUpdate(FileStateRunning, attempt, transferred, speed)
+				})
 			}
 		}
 		if err == nil {
@@ -406,15 +527,16 @@ func (e *Engine) syncItem(ctx context.Context, item MediaItem, local *localSnaps
 			record.UpdatedAt = time.Now().UTC()
 			_ = e.store.Put(record)
 			e.releasePath(record.TargetPath)
-			return syncFailed
+			return syncFailed, &ItemFailure{FileName: item.OriginalFileName, Attempts: attempt, Cause: err}
 		}
+		onUpdate(FileStateRetrying, attempt, 0, 0)
 		select {
 		case <-ctx.Done():
 			record.Status = StatusFailed
 			record.UpdatedAt = time.Now().UTC()
 			_ = e.store.Put(record)
 			e.releasePath(record.TargetPath)
-			return syncFailed
+			return syncFailed, &ItemFailure{FileName: item.OriginalFileName, Attempts: attempt, Cause: ctx.Err()}
 		case <-time.After(e.retryDelay(attempt)):
 		}
 	}
@@ -425,10 +547,10 @@ func (e *Engine) syncItem(ctx context.Context, item MediaItem, local *localSnaps
 	record.UpdatedAt = completed
 	if err := e.store.Put(record); err != nil {
 		e.releasePath(record.TargetPath)
-		return syncFailed
+		return syncFailed, &ItemFailure{FileName: item.OriginalFileName, Attempts: e.config.MaxAttempts, Cause: err}
 	}
 	e.releasePath(record.TargetPath)
-	return syncCompleted
+	return syncCompleted, nil
 }
 
 // retryDelay grows the wait between download attempts exponentially so an overloaded
@@ -554,6 +676,10 @@ func fileMatches(path string, expected int64) bool {
 }
 
 func writeAtomically(ctx context.Context, path string, data io.ReadCloser, expected int64) error {
+	return writeAtomicallyWithProgress(ctx, path, data, expected, nil)
+}
+
+func writeAtomicallyWithProgress(ctx context.Context, path string, data io.ReadCloser, expected int64, onProgress func(int64, int64)) error {
 	closed := false
 	defer func() {
 		if !closed {
@@ -571,6 +697,13 @@ func writeAtomically(ctx context.Context, path string, data io.ReadCloser, expec
 	temporaryName := temporary.Name()
 	defer os.Remove(temporaryName)
 	reader := io.Reader(&contextReader{ctx: ctx, reader: data})
+	if onProgress != nil {
+		reader = &progressReader{
+			reader:     reader,
+			onProgress: onProgress,
+			lastTime:   time.Now(),
+		}
+	}
 	if expected > 0 && expected < int64(^uint64(0)>>1) {
 		reader = io.LimitReader(reader, expected+1)
 	}
@@ -607,6 +740,35 @@ func writeAtomically(ctx context.Context, path string, data io.ReadCloser, expec
 		return fmt.Errorf("place media file without overwrite: %w", err)
 	}
 	return nil
+}
+
+type progressReader struct {
+	reader      io.Reader
+	onProgress  func(int64, int64)
+	transferred int64
+	lastBytes   int64
+	lastTime    time.Time
+}
+
+func (reader *progressReader) Read(buffer []byte) (int, error) {
+	count, err := reader.reader.Read(buffer)
+	reader.transferred += int64(count)
+	now := time.Now()
+	if err == nil && now.Sub(reader.lastTime) < 250*time.Millisecond {
+		return count, err
+	}
+	elapsed := now.Sub(reader.lastTime).Seconds()
+	speed := int64(0)
+	if elapsed > 0 {
+		speed = int64(float64(reader.transferred-reader.lastBytes) / elapsed)
+	}
+	if speed < 0 {
+		speed = 0
+	}
+	reader.lastBytes = reader.transferred
+	reader.lastTime = now
+	reader.onProgress(reader.transferred, speed)
+	return count, err
 }
 
 type contextReader struct {

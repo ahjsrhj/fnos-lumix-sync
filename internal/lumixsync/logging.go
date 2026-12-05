@@ -195,6 +195,41 @@ func (hub *LogHub) Snapshot(after uint64, limit int) []LogEntry {
 	return result
 }
 
+// SnapshotBefore returns up to limit entries older than before, oldest first.
+// A zero before value selects the newest entries currently in the buffer.
+// The boolean reports whether even older entries remain available.
+func (hub *LogHub) SnapshotBefore(before uint64, limit int) ([]LogEntry, bool) {
+	if hub == nil {
+		return nil, false
+	}
+	if limit <= 0 || limit > len(hub.entries) {
+		limit = len(hub.entries)
+	}
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+
+	end := hub.count
+	if before != 0 {
+		end = 0
+		for end < hub.count {
+			entry := hub.entries[(hub.head+end)%len(hub.entries)]
+			if entry.Seq >= before {
+				break
+			}
+			end++
+		}
+	}
+	start := end - limit
+	if start < 0 {
+		start = 0
+	}
+	result := make([]LogEntry, 0, end-start)
+	for index := start; index < end; index++ {
+		result = append(result, hub.entries[(hub.head+index)%len(hub.entries)])
+	}
+	return result, start > 0
+}
+
 // LastSeq returns the newest sequence number, or 0 when the buffer is empty.
 func (hub *LogHub) LastSeq() uint64 {
 	if hub == nil {

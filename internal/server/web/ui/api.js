@@ -9,7 +9,7 @@ export function useLumixApi() {
   const config = reactive({ cameraAddress: '', discoveryMethod: 'manual', targetDirectory: '', syncType: 'photos', concurrency: 1 })
   const fsContext = reactive({ loaded: false, inFnos: false, openApiAvailable: false, appName: 'lumixsync', isAdmin: false, uid: 0, authorizedPaths: [], target: null })
   const pairing = reactive({ state: 'idle', message: '正在读取相机状态。', paired: false, connected: false, camera: '' })
-  const task = reactive({ state: 'idle', discovered: 0, completed: 0, skipped: 0, failed: 0 })
+  const task = reactive({ state: 'idle', discovered: 0, completed: 0, skipped: 0, failed: 0, current: null, files: [] })
   const health = reactive({ version: '', online: false })
   const error = reactive({ message: '' })
   let preferredLang = ''
@@ -202,9 +202,12 @@ export function useLumixApi() {
     await refresh()
   }
 
-  // Diagnostic log snapshot. `after` is the last sequence number already held by the caller.
-  async function loadLogs({ after = 0, limit = 500, level = '', scope = '' } = {}) {
-    const params = new URLSearchParams({ after: String(after || 0), limit: String(limit || 500) })
+  // Diagnostic log pages: no cursor returns the newest page, `before` pages backwards,
+  // and `after` fetches entries newer than the last sequence already held.
+  async function loadLogs({ after, before, limit = 500, level = '', scope = '' } = {}) {
+    const params = new URLSearchParams({ limit: String(limit || 500) })
+    if (after !== undefined && after !== null) params.set('after', String(after || 0))
+    if (before !== undefined && before !== null) params.set('before', String(before || 0))
     if (level) params.set('level', level)
     if (scope) params.set('scope', scope)
     return api(`/api/logs?${params.toString()}`)

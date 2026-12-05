@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"fnos-lumix-sync/internal/lumixsync"
+	"fnos-lumix-sync/internal/syncengine"
 )
 
 type Config struct {
@@ -71,16 +72,17 @@ func (config Config) Validate() error {
 }
 
 type TaskStatus struct {
-	State        string    `json:"state"`
-	StartedAt    time.Time `json:"startedAt,omitempty"`
-	FinishedAt   time.Time `json:"finishedAt,omitempty"`
-	Current      string    `json:"current,omitempty"`
-	Discovered   int       `json:"discovered"`
-	Completed    int       `json:"completed"`
-	Skipped      int       `json:"skipped"`
-	Failed       int       `json:"failed"`
-	LastError    string    `json:"lastError,omitempty"`
-	CancelActive bool      `json:"cancelActive"`
+	State        string                    `json:"state"`
+	StartedAt    time.Time                 `json:"startedAt,omitempty"`
+	FinishedAt   time.Time                 `json:"finishedAt,omitempty"`
+	Current      *syncengine.FileProgress  `json:"current,omitempty"`
+	Files        []syncengine.FileProgress `json:"files,omitempty"`
+	Discovered   int                       `json:"discovered"`
+	Completed    int                       `json:"completed"`
+	Skipped      int                       `json:"skipped"`
+	Failed       int                       `json:"failed"`
+	LastError    string                    `json:"lastError,omitempty"`
+	CancelActive bool                      `json:"cancelActive"`
 }
 
 type Runtime struct {
@@ -271,7 +273,13 @@ func (runtime *Runtime) saveConfigLocked() error {
 func (runtime *Runtime) Task() TaskStatus {
 	runtime.mu.RLock()
 	defer runtime.mu.RUnlock()
-	return runtime.task
+	status := runtime.task
+	if runtime.task.Current != nil {
+		current := *runtime.task.Current
+		status.Current = &current
+	}
+	status.Files = append([]syncengine.FileProgress(nil), runtime.task.Files...)
+	return status
 }
 
 func (runtime *Runtime) CancelTask() bool {
@@ -289,6 +297,12 @@ func (runtime *Runtime) Diagnostics() map[string]any {
 	runtime.mu.RLock()
 	defer runtime.mu.RUnlock()
 	client := runtime.fnosClient()
+	task := runtime.task
+	if runtime.task.Current != nil {
+		current := *runtime.task.Current
+		task.Current = &current
+	}
+	task.Files = append([]syncengine.FileProgress(nil), runtime.task.Files...)
 	return map[string]any{
 		"version": runtime.version,
 		"config": map[string]any{
@@ -304,7 +318,7 @@ func (runtime *Runtime) Diagnostics() map[string]any {
 			"sysVersion":       strings.TrimSpace(client.getenv("TRIM_SYS_VERSION")),
 			"sysArch":          strings.TrimSpace(client.getenv("TRIM_SYS_ARCH")),
 		},
-		"task":                  runtime.task,
+		"task":                  task,
 		"sensitiveDataIncluded": false,
 	}
 }

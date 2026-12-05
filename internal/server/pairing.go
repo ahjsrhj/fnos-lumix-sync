@@ -389,7 +389,7 @@ func (runtime *Runtime) runPairing(ctx context.Context, run uint64) {
 func (runtime *Runtime) monitorConnection(ctx context.Context, run uint64, client *lumixsync.Client, session string) {
 	interval := runtime.monitorInterval
 	if interval <= 0 {
-		interval = 5 * time.Second
+		interval = 3 * time.Second
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

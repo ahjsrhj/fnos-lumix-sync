@@ -29,11 +29,18 @@ export function dismissToast(id) {
 }
 
 export function formatBytes(bytes) {
-  if (!bytes || bytes <= 0) return '—'
+  if (bytes === null || bytes === undefined || bytes < 0) return '—'
+  if (bytes === 0) return '0 B'
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+export function formatSpeed(bytesPerSecond) {
+  const value = Number(bytesPerSecond) || 0
+  if (value <= 0) return '0 B/s'
+  return `${formatBytes(value)}/s`
 }
 
 export function formatTime(iso) {

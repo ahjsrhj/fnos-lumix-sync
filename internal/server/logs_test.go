@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -63,6 +64,41 @@ func TestLogRoutes(t *testing.T) {
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/logs", nil))
 	if err := json.Unmarshal(response.Body.Bytes(), &snapshot); err != nil || len(snapshot.Entries) != 1 || snapshot.Entries[0].Message != "日志已清空（由界面触发）" {
 		t.Fatalf("buffer not cleared: %s", response.Body.String())
+	}
+}
+
+func TestLogPagination(t *testing.T) {
+	runtime, _ := NewRuntime("test", "")
+	defer runtime.Close()
+	runtime.logs.Clear()
+	for index := 1; index <= 5; index++ {
+		runtime.logs.Info("test", fmt.Sprintf("entry-%d", index), nil)
+	}
+	handler := HandlerWithRuntime("test", runtime)
+
+	var page struct {
+		Entries []lumixsync.LogEntry `json:"entries"`
+		HasMore bool                 `json:"hasMore"`
+	}
+	load := func(target string) {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, target, nil))
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &page) != nil {
+			t.Fatalf("load %s failed: %d %s", target, response.Code, response.Body.String())
+		}
+	}
+
+	load("/api/logs?limit=2")
+	if len(page.Entries) != 2 || page.Entries[0].Message != "entry-4" || page.Entries[1].Message != "entry-5" || !page.HasMore {
+		t.Fatalf("unexpected newest page: %+v", page)
+	}
+	load(fmt.Sprintf("/api/logs?before=%d&limit=2", page.Entries[0].Seq))
+	if len(page.Entries) != 2 || page.Entries[0].Message != "entry-2" || page.Entries[1].Message != "entry-3" || !page.HasMore {
+		t.Fatalf("unexpected older page: %+v", page)
+	}
+	load(fmt.Sprintf("/api/logs?before=%d&limit=2", page.Entries[0].Seq))
+	if len(page.Entries) != 1 || page.Entries[0].Message != "entry-1" || page.HasMore {
+		t.Fatalf("unexpected oldest page: %+v", page)
 	}
 }
 

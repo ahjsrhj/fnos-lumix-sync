@@ -239,8 +239,8 @@ const App = {
     const syncHostTitle = () => {
       let title = '松下同步'
       if (task.state === 'running') {
-        const done = (task.completed || 0) + (task.skipped || 0) + (task.failed || 0)
-        const pct = task.discovered ? Math.min(100, Math.round((done / task.discovered) * 100)) : 0
+        const processed = (task.completed || 0) + (task.skipped || 0)
+        const pct = task.discovered ? Math.min(100, Math.round((processed / task.discovered) * 100)) : 0
         title = `松下同步 · 同步中 ${pct}%`
       } else if (ui.view !== 'board' && viewTitles[ui.view]) {
         title = `松下同步 · ${viewTitles[ui.view]}`
@@ -287,7 +287,7 @@ const App = {
       timer = setTimeout(async () => {
         await refresh()
         if (timer) scheduleRefresh()
-      }, fast ? 1000 : 5000)
+      }, fast ? 700 : 5000)
     }
     onMounted(() => {
       loadConfig().finally(() => loadFsContext())

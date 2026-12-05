@@ -2,6 +2,7 @@ package lumixsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMediaStreamAndHeaders(t *testing.T) {
@@ -70,5 +72,40 @@ func TestMediaTruncatedResponseIsObservable(t *testing.T) {
 	defer response.Body.Close()
 	if _, err := io.ReadAll(response.Body); err != io.ErrUnexpectedEOF {
 		t.Fatalf("expected truncated response, got %v", err)
+	}
+}
+
+func TestMediaStalledBodyIsCancelled(t *testing.T) {
+	stalled := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		response.Header().Set("Content-Length", "10")
+		response.WriteHeader(http.StatusOK)
+		_, _ = response.Write([]byte("a"))
+		if flusher, ok := response.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		<-request.Context().Done()
+		close(stalled)
+	}))
+	defer server.Close()
+	ip, _, _ := net.SplitHostPort(server.Listener.Addr().String())
+	client, err := NewMediaClient(ip, "", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.idleTimeout = 40 * time.Millisecond
+	response, err := client.Open(context.Background(), server.URL+"/image.jpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	buffer := make([]byte, 8)
+	if _, err := io.ReadFull(response.Body, buffer); err == nil || !errors.Is(err, ErrMediaStalled) || !strings.Contains(err.Error(), "stalled") {
+		t.Fatalf("expected stalled transfer error, got %v", err)
+	}
+	select {
+	case <-stalled:
+	case <-time.After(time.Second):
+		t.Fatal("camera request was not cancelled after transfer stalled")
 	}
 }

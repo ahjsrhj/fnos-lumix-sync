@@ -106,9 +106,43 @@ func (runtime *Runtime) StartTaskForUser(reqCtx context.Context, user GatewayUse
 
 func (runtime *Runtime) executeTask(ctx context.Context, config Config, camera cameraSession, statePath string) {
 	update := func(progress syncengine.Progress) {
+		var event *syncengine.FileProgress
 		runtime.mu.Lock()
 		runtime.task.Discovered, runtime.task.Completed, runtime.task.Skipped, runtime.task.Failed = progress.Discovered, progress.Completed, progress.Skipped, progress.Failed
+		if progress.Current != nil {
+			current := *progress.Current
+			runtime.task.Current = &current
+		} else {
+			runtime.task.Current = nil
+		}
+		if progress.Event != nil {
+			completed := *progress.Event
+			runtime.task.Files = append(runtime.task.Files, completed)
+			if len(runtime.task.Files) > 1000 {
+				runtime.task.Files = append([]syncengine.FileProgress(nil), runtime.task.Files[len(runtime.task.Files)-1000:]...)
+			}
+			event = &completed
+		}
 		runtime.mu.Unlock()
+		if event != nil {
+			fields := map[string]string{
+				"file":        event.FileName,
+				"state":       event.State,
+				"index":       strconv.Itoa(event.Index),
+				"total":       strconv.Itoa(event.Total),
+				"size":        strconv.FormatInt(event.Size, 10),
+				"transferred": strconv.FormatInt(event.Transferred, 10),
+				"speed":       strconv.FormatInt(event.Speed, 10),
+			}
+			switch event.State {
+			case syncengine.FileStateFailed:
+				runtime.logs.Warn("sync", "文件同步失败，任务停止", fields)
+			case syncengine.FileStateSkipped:
+				runtime.logs.Info("sync", "文件已存在，跳过", fields)
+			default:
+				runtime.logs.Info("sync", "文件同步完成", fields)
+			}
+		}
 	}
 	progress, err := runtime.runTask(ctx, config, camera, statePath, update)
 	wasCancelled := ctx.Err() != nil
@@ -124,6 +158,7 @@ func (runtime *Runtime) executeTask(ctx context.Context, config Config, camera c
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
 	runtime.task.Discovered, runtime.task.Completed, runtime.task.Skipped, runtime.task.Failed = progress.Discovered, progress.Completed, progress.Skipped, progress.Failed
+	runtime.task.Current = nil
 	runtime.task.FinishedAt = time.Now().UTC()
 	runtime.task.CancelActive = false
 	if runtime.cancel != nil {
@@ -152,6 +187,19 @@ func friendlyTaskError(err error) string {
 	if err == nil {
 		return "同步失败；请检查相机状态、网络与目标目录。"
 	}
+	var itemFailure *syncengine.ItemFailure
+	if errors.As(err, &itemFailure) {
+		if errors.Is(itemFailure.Cause, lumixsync.ErrMediaStalled) {
+			return fmt.Sprintf("同步已停止：相机在传输文件「%s」时长时间没有响应，后续文件未继续处理。已完成的文件会保留，请给相机充电、重启相机并重新配对后再试。", itemFailure.FileName)
+		}
+		if isCameraConnectionReset(itemFailure.Cause) {
+			return fmt.Sprintf("同步已停止：文件「%s」下载时相机连接被重置或会话异常，后续文件未继续处理。已完成的文件会保留，请给相机充电、重启相机并重新配对后再试。", itemFailure.FileName)
+		}
+		if itemFailure.Attempts > 0 {
+			return fmt.Sprintf("同步已停止：文件「%s」在 %d 次尝试后仍失败，后续文件未继续处理。已完成的文件会保留，请检查相机与目标目录后重试。", itemFailure.FileName, itemFailure.Attempts)
+		}
+		return fmt.Sprintf("同步已停止：文件「%s」无法处理，后续文件未继续处理。已完成的文件会保留，请检查相机与目标目录后重试。", itemFailure.FileName)
+	}
 	msg := err.Error()
 	lower := strings.ToLower(msg)
 	switch {
@@ -171,9 +219,21 @@ func friendlyTaskError(err error) string {
 		return "同步失败：保存目录不存在或不可访问，请在设置中重新选择保存目录。"
 	case strings.Contains(lower, "no space left on device"):
 		return "同步失败：NAS 目标存储空间不足，请清理空间或更换保存目录。"
+	case isCameraConnectionReset(err):
+		return "同步失败：相机连接被重置或会话异常（err_critical），请给相机充电、重启相机并重新配对后再试。"
 	default:
 		return "同步失败；请检查相机状态、网络与目标目录。"
 	}
+}
+
+func isCameraConnectionReset(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "err_critical") ||
+		strings.Contains(lower, "camera rejected state request")
 }
 
 func runCameraTask(ctx context.Context, config Config, camera cameraSession, statePath string, update func(syncengine.Progress)) (syncengine.Progress, error) {
@@ -228,8 +288,14 @@ func runCameraTask(ctx context.Context, config Config, camera cameraSession, sta
 		// Pinned to 1: the camera media service resets connections under concurrent
 		// downloads (measured 50% failure at 2-3), while serial transfers succeeded 3/3.
 		Concurrency: 1,
-		Mode:        engineMode,
-		OnProgress:  update,
+		// Retry the same file once; stop the task instead of skipping to the next
+		// file if it still fails.
+		MaxAttempts: 2,
+		// Give the camera a moment to recover from a reset before retrying the
+		// same file; a short 250ms retry is too fast for the media service.
+		RetryBackoff: 2 * time.Second,
+		Mode:         engineMode,
+		OnProgress:   update,
 	})
 	if err != nil {
 		return syncengine.Progress{}, err

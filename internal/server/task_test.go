@@ -66,6 +66,69 @@ func TestTaskLifecycleAndRedaction(t *testing.T) {
 	}
 }
 
+func TestTaskStatusTracksCurrentFileAndEvents(t *testing.T) {
+	runtime := taskFixture(t)
+	currentReady := make(chan struct{})
+	eventReady := make(chan struct{})
+	runtime.runTask = func(ctx context.Context, config Config, camera cameraSession, statePath string, update func(syncengine.Progress)) (syncengine.Progress, error) {
+		update(syncengine.Progress{
+			Discovered: 2,
+			Current: &syncengine.FileProgress{
+				FileName:    "P1000001.JPG",
+				State:       syncengine.FileStateRunning,
+				Index:       1,
+				Total:       2,
+				Size:        1024,
+				Transferred: 512,
+				Speed:       2048,
+			},
+		})
+		close(currentReady)
+		<-eventReady
+		update(syncengine.Progress{
+			Discovered: 2,
+			Completed:  1,
+			Event: &syncengine.FileProgress{
+				FileName:    "P1000001.JPG",
+				State:       syncengine.FileStateCompleted,
+				Index:       1,
+				Total:       2,
+				Size:        1024,
+				Transferred: 1024,
+			},
+		})
+		<-ctx.Done()
+		return syncengine.Progress{Discovered: 2, Completed: 1}, ctx.Err()
+	}
+	if err := runtime.StartTask(); err != nil {
+		t.Fatal(err)
+	}
+	<-currentReady
+	status := runtime.Task()
+	if status.Current == nil || status.Current.FileName != "P1000001.JPG" || status.Current.Transferred != 512 || status.Current.Speed != 2048 {
+		t.Fatalf("current file was not exposed: %+v", status)
+	}
+	close(eventReady)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		status = runtime.Task()
+		if len(status.Files) == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if len(status.Files) != 1 || status.Files[0].State != syncengine.FileStateCompleted || status.Files[0].Transferred != 1024 {
+		t.Fatalf("file event was not retained: %+v", status)
+	}
+	if !runtime.CancelTask() {
+		t.Fatal("cancel failed")
+	}
+	status = waitTask(t, runtime)
+	if status.State != "cancelled" || status.Current != nil || len(status.Files) != 1 {
+		t.Fatalf("unexpected final task status: %+v", status)
+	}
+}
+
 func TestTaskCancelAndExclusivity(t *testing.T) {
 	runtime := taskFixture(t)
 	started := make(chan struct{})
@@ -147,6 +210,28 @@ func TestFriendlyTaskErrorExplainsUPnP701(t *testing.T) {
 	message := friendlyTaskError(&lumixsync.UPnPError{HTTPStatus: 500, Code: 701, Description: "No such object"})
 	if !strings.Contains(message, "图库目录") || !strings.Contains(message, "回放模式") {
 		t.Fatalf("unhelpful UPnP 701 message: %s", message)
+	}
+}
+
+func TestFriendlyTaskErrorExplainsStoppedFile(t *testing.T) {
+	message := friendlyTaskError(&syncengine.ItemFailure{FileName: "P1000001.JPG", Attempts: 2})
+	if !strings.Contains(message, "P1000001.JPG") || !strings.Contains(message, "2 次") || !strings.Contains(message, "停止") {
+		t.Fatalf("unhelpful item failure message: %s", message)
+	}
+}
+
+func TestFriendlyTaskErrorExplainsStalledCamera(t *testing.T) {
+	message := friendlyTaskError(&syncengine.ItemFailure{FileName: "P1000002.JPG", Attempts: 2, Cause: lumixsync.ErrMediaStalled})
+	if !strings.Contains(message, "P1000002.JPG") || !strings.Contains(message, "没有响应") || !strings.Contains(message, "重启相机") {
+		t.Fatalf("unhelpful stalled camera message: %s", message)
+	}
+}
+
+func TestFriendlyTaskErrorExplainsCameraConnectionReset(t *testing.T) {
+	cause := errors.New("media request failed: read tcp: connection reset by peer")
+	message := friendlyTaskError(&syncengine.ItemFailure{FileName: "P1000003.JPG", Attempts: 2, Cause: cause})
+	if !strings.Contains(message, "P1000003.JPG") || !strings.Contains(message, "连接被重置") || !strings.Contains(message, "重启相机") {
+		t.Fatalf("unhelpful connection reset message: %s", message)
 	}
 }
 

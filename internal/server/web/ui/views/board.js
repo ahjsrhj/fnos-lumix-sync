@@ -1,7 +1,7 @@
 // Vue is loaded globally by index.html.
 const { computed } = window.Vue
 import UiIcon from '../icons.js'
-import { AnimNumber, formatTime, formatClock, formatDuration, taskLabels, pairingTone, pairingLabel, setupSteps } from '../core.js'
+import { AnimNumber, formatTime, formatClock, formatDuration, formatBytes, formatSpeed, taskLabels, pairingTone, pairingLabel, setupSteps } from '../core.js'
 
 export default {
   name: 'BoardView',
@@ -10,11 +10,18 @@ export default {
   emits: ['start-task', 'cancel-task', 'open', 'view', 'edit', 'open-folder'],
   setup(props, { emit }) {
     const running = computed(() => props.task.state === 'running')
-    const done = computed(() => (props.task.completed || 0) + (props.task.skipped || 0) + (props.task.failed || 0))
+    const processed = computed(() => (props.task.completed || 0) + (props.task.skipped || 0))
+    const current = computed(() => props.task.current || null)
+    const speedText = computed(() => running.value && current.value ? formatSpeed(current.value.speed) : '—')
+    const filePercent = computed(() => {
+      const file = current.value
+      if (!file || !file.size) return 0
+      return Math.max(0, Math.min(100, Math.round(((file.transferred || 0) / file.size) * 100)))
+    })
     const pct = computed(() => {
       if (props.task.state === 'completed') return 100
       if (!props.task.discovered) return 0
-      return Math.min(100, Math.round((done.value / props.task.discovered) * 100))
+      return Math.min(100, Math.round((processed.value / props.task.discovered) * 100))
     })
     const dial = 2 * Math.PI * 84
     const dialOffset = computed(() => dial * (1 - pct.value / 100))
@@ -93,8 +100,8 @@ export default {
     })
 
     const subline = computed(() => {
-      if (running.value) return `正在从相机读取照片写入目标目录，已处理 <b>${props.task.completed}</b> / ${props.task.discovered || 0} 个文件。`
-      if (props.task.state === 'failed') return props.task.lastError || '部分文件同步失败，可查看同步记录定位原因。'
+      if (running.value) return `正在从相机读取照片写入目标目录，已处理 <b>${processed.value}</b> / ${props.task.discovered || 0} 个文件。单个文件失败会先重试，仍失败则停止同步。`
+      if (props.task.state === 'failed') return props.task.lastError || '同步已停止，已完成的文件会保留，可查看同步记录定位原因。'
       if (!props.config.targetDirectory) return '指定 NAS 上存放照片的文件夹后，即可与相机建立连接并开始备份。'
       if (!props.pairing.paired) return '确保相机与 NAS 处于同一局域网，在相机上打开「应用连接」后完成一次配对。'
       return '相机只读同步、不覆盖已有文件；浏览或同步时自动切换相机到回放模式。'
@@ -107,9 +114,9 @@ export default {
     }
 
     return {
-      running, pct, dial, dialOffset, dialTone, counts, recent, facts, setup, showSetup,
+      running, processed, current, speedText, filePercent, pct, dial, dialOffset, dialTone, counts, recent, facts, setup, showSetup,
       headline, subline, taskLabels, pairingLabel, pairingTone, targetDisplay,
-      formatClock, formatDuration, formatTime, onStep,
+      formatBytes, formatClock, formatDuration, formatTime, onStep,
     }
   },
   template: `
@@ -135,6 +142,18 @@ export default {
 
         <div class="progress" :class="{'is-running': running}" v-if="running || task.discovered" :style="{'--pct': pct + '%'}"><i></i></div>
 
+        <div class="transfer-live" v-if="running && current">
+          <span class="transfer-file" :title="current.fileName">【{{ current.fileName }}】</span>
+          <span class="transfer-state">{{ current.state === 'retrying' ? '重试中' : '同步中' }}</span>
+          <span class="transfer-count mono">{{ current.index }}/{{ current.total }}</span>
+          <span class="transfer-track"><i :style="{width: filePercent + '%'}"></i></span>
+          <span class="transfer-bytes mono">{{ formatBytes(current.transferred) }} / {{ formatBytes(current.size) }}</span>
+          <strong class="transfer-speed mono">{{ speedText }}</strong>
+        </div>
+        <div class="transfer-live is-preparing" v-else-if="running">
+          <span class="transfer-state">正在读取相机图库并准备文件…</span>
+        </div>
+
         <div class="hero-actions">
           <button v-if="!running" class="btn btn-primary btn-lg" @click="$emit('start-task')">
             <UiIcon name="play"/>{{ task.state === 'completed' ? '再次同步' : '开始同步' }}
@@ -155,7 +174,7 @@ export default {
         <div class="dial-center">
           <strong><AnimNumber :value="pct"/><small>%</small></strong>
           <span>{{ taskLabels[task.state] || task.state }}</span>
-          <em>{{ task.completed || 0 }}/{{ task.discovered || 0 }}</em>
+          <em>{{ processed }}/{{ task.discovered || 0 }}</em>
         </div>
       </div>
     </div>
