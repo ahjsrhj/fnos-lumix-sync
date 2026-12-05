@@ -1,7 +1,6 @@
 package lumixsync
 
 import (
-	"context"
 	"io"
 	"net/http"
 	"net/http/httptrace"
@@ -130,8 +129,8 @@ func (transport *TracingTransport) RoundTrip(request *http.Request) (*http.Respo
 			"elapsed": time.Since(started).Round(time.Millisecond).String(),
 			"error":   DescribeNetError(err),
 		}
-		if context.Cause(request.Context()) != nil {
-			fields["context"] = DescribeError(context.Cause(request.Context()))
+		if ctxErr := request.Context().Err(); ctxErr != nil {
+			fields["context"] = DescribeError(ctxErr)
 		}
 		hub.Error(scope, "✗ 请求失败（未收到响应）", fields)
 		return nil, err
