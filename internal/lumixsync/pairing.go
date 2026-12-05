@@ -57,6 +57,7 @@ func NewClient(base string, transport *http.Client) (*Client, error) {
 	}
 	client := *transport
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client = *WithTracing(&client, "cam.cgi")
 	return &Client{base: parsed, http: &client, retryDelay: time.Second}, nil
 }
 
@@ -189,6 +190,7 @@ func (client *Client) requestPairingKey(ctx context.Context) (uint32, error) {
 		if err != nil {
 			return 0, errors.New("invalid camera pairing key")
 		}
+		RegisterSecret(strings.TrimSpace(fields[1]))
 		return uint32(key), nil
 	}
 	return 0, errors.New("camera did not provide a pairing key")
@@ -316,6 +318,8 @@ func (pairing *Pairing) Poll(ctx context.Context) (PairingResult, error) {
 		default:
 			return PairingResult{}, errors.New("camera returned an invalid pairing response")
 		}
+		// The session token is a credential: mask it everywhere in the diagnostic log.
+		RegisterSecret(session)
 		return PairingResult{
 			State:      "connected",
 			Session:    session,
@@ -522,23 +526,60 @@ func (client *Client) get(ctx context.Context, rawQuery string, session string) 
 	endpoint.RawQuery = rawQuery
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
+		DefaultLogHub().Error("cam.cgi", "无法构造相机请求", map[string]string{
+			"base":  redactURL(client.base.String()),
+			"query": redactSensitiveParams(rawQuery),
+			"error": DescribeError(err),
+		})
 		return "", errors.New("cannot create camera request")
 	}
 	request.Header.Set("User-Agent", "LUMIX Sync")
 	if session != "" {
 		request.Header.Set("X-SESSION_ID", session)
 	}
+	DefaultLogHub().Debug("cam.cgi", "发起相机控制请求", map[string]string{
+		"url":          redactURL(endpoint.String()),
+		"query":        redactSensitiveParams(rawQuery),
+		"hasSession":   boolText(session != ""),
+		"sessionBytes": intText(int64(len(session))),
+	})
 	response, err := client.http.Do(request)
 	if err != nil {
-		return "", errors.New("camera request failed")
+		DefaultLogHub().Error("cam.cgi", "相机请求失败", map[string]string{
+			"url":     redactURL(endpoint.String()),
+			"query":   redactSensitiveParams(rawQuery),
+			"elapsed": "see transport log",
+			"error":   DescribeNetError(err),
+			"ctx":     DescribeError(ctx.Err()),
+		})
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", fmt.Errorf("camera request failed: %w", ctxErr)
+		}
+		return "", fmt.Errorf("camera request failed: %w", err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
+		DefaultLogHub().Warn("cam.cgi", "相机返回非 200 状态", map[string]string{
+			"url":    redactURL(endpoint.String()),
+			"query":  redactSensitiveParams(rawQuery),
+			"status": response.Status,
+		})
 		return "", fmt.Errorf("camera returned HTTP %d", response.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 65537))
 	if err != nil || len(body) > 65536 {
+		DefaultLogHub().Warn("cam.cgi", "相机响应读取失败或超长", map[string]string{
+			"url":   redactURL(endpoint.String()),
+			"query": redactSensitiveParams(rawQuery),
+			"error": DescribeError(err),
+			"bytes": intText(int64(len(body))),
+		})
 		return "", errors.New("invalid camera response")
 	}
+	DefaultLogHub().Debug("cam.cgi", "相机响应内容", map[string]string{
+		"query": redactSensitiveParams(rawQuery),
+		"bytes": intText(int64(len(body))),
+		"body":  SanitizeBody(string(body), 400),
+	})
 	return string(body), nil
 }

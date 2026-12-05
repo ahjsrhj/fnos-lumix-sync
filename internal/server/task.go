@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -89,6 +91,15 @@ func (runtime *Runtime) StartTaskForUser(reqCtx context.Context, user GatewayUse
 		}
 	}
 	statePath := filepath.Join(filepath.Dir(runtime.configPath), "sync-state.json")
+	runtime.logs.Info("sync", "同步任务已启动", map[string]string{
+		"mode":        mode,
+		"concurrency": strconv.Itoa(config.Concurrency),
+		"syncType":    config.SyncType,
+		"targetSet":   fmt.Sprintf("%t", config.TargetDirectory != ""),
+		"camera":      camera.device.Address,
+		"udn":         camera.device.UDN,
+		"selected":    strconv.Itoa(len(selected)),
+	})
 	go runtime.executeTask(ctx, config, camera, statePath)
 	return nil
 }
@@ -101,6 +112,15 @@ func (runtime *Runtime) executeTask(ctx context.Context, config Config, camera c
 	}
 	progress, err := runtime.runTask(ctx, config, camera, statePath, update)
 	wasCancelled := ctx.Err() != nil
+	runtime.logs.Info("sync", "同步任务执行结束", map[string]string{
+		"mode":       camera.syncMode,
+		"cancelled":  fmt.Sprintf("%t", wasCancelled),
+		"discovered": strconv.Itoa(progress.Discovered),
+		"completed":  strconv.Itoa(progress.Completed),
+		"skipped":    strconv.Itoa(progress.Skipped),
+		"failed":     strconv.Itoa(progress.Failed),
+		"error":      lumixsync.DescribeError(err),
+	})
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
 	runtime.task.Discovered, runtime.task.Completed, runtime.task.Skipped, runtime.task.Failed = progress.Discovered, progress.Completed, progress.Skipped, progress.Failed
@@ -117,6 +137,10 @@ func (runtime *Runtime) executeTask(ctx context.Context, config Config, camera c
 		runtime.task.State = "failed"
 		if err != nil {
 			log.Printf("sync task failed (mode=%s discovered=%d completed=%d failed=%d): %s", camera.syncMode, progress.Discovered, progress.Completed, progress.Failed, sanitizeLogError(err, camera.token))
+			runtime.logs.Error("sync", "同步任务失败", map[string]string{
+				"mode":  camera.syncMode,
+				"error": sanitizeLogError(err, camera.token),
+			})
 		}
 		runtime.task.LastError = friendlyTaskError(err)
 	default:

@@ -2,7 +2,7 @@
 const { reactive } = window.Vue
 
 const base = location.pathname
-  .replace(/\/(gallery|connection|activity|settings)\/?$/, '')
+  .replace(/\/(gallery|connection|activity|settings|logs)\/?$/, '')
   .replace(/\/+$/, '')
 
 export function useLumixApi() {
@@ -198,5 +198,25 @@ export function useLumixApi() {
     await refresh()
   }
 
-  return { config, fsContext, pairing, task, health, error, setLanguage, refresh, loadConfig, loadFsContext, listFsDir, createFsDir, saveConfig, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, deleteGalleryPhotos }
+  // Diagnostic log snapshot. `after` is the last sequence number already held by the caller.
+  async function loadLogs({ after = 0, limit = 500, level = '', scope = '' } = {}) {
+    const params = new URLSearchParams({ after: String(after || 0), limit: String(limit || 500) })
+    if (level) params.set('level', level)
+    if (scope) params.set('scope', scope)
+    return api(`/api/logs?${params.toString()}`)
+  }
+
+  function logStreamUrl(after = 0) {
+    return `${base}/api/logs/stream?after=${encodeURIComponent(String(after || 0))}`
+  }
+
+  async function clearLogs() {
+    return api('/api/logs', { method: 'DELETE', headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+  }
+
+  async function runConnectionTest() {
+    return api('/api/connection-test', { method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+  }
+
+  return { config, fsContext, pairing, task, health, error, setLanguage, refresh, loadConfig, loadFsContext, listFsDir, createFsDir, saveConfig, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, deleteGalleryPhotos, loadLogs, logStreamUrl, clearLogs, runConnectionTest }
 }

@@ -80,6 +80,7 @@ func NewGalleryClientWithPath(origin, controlPath string, client *http.Client) (
 	}
 	copyClient := *client
 	copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	copyClient = *WithTracing(&copyClient, "dlna")
 	return &GalleryClient{origin: parsed, controlPath: path, client: &copyClient}, nil
 }
 
@@ -104,11 +105,28 @@ func (gallery *GalleryClient) Browse(ctx context.Context, objectID string, start
 	request.Header.Set("SOAPAction", "urn:schemas-upnp-org:service:ContentDirectory:1#Browse")
 	response, err := gallery.client.Do(request)
 	if err != nil {
-		return GalleryPage{}, errors.New("gallery request failed")
+		DefaultLogHub().Error("dlna", "图库 Browse 请求失败", map[string]string{
+			"endpoint": redactURL(endpoint.String()),
+			"objectId": SanitizeLogValue(objectID),
+			"start":    fmt.Sprintf("%d", start),
+			"count":    fmt.Sprintf("%d", count),
+			"error":    DescribeNetError(err),
+			"ctx":      DescribeError(ctx.Err()),
+		})
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return GalleryPage{}, fmt.Errorf("gallery request failed: %w", ctxErr)
+		}
+		return GalleryPage{}, fmt.Errorf("gallery request failed: %w", err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		DefaultLogHub().Warn("dlna", "图库 Browse 返回非 200", map[string]string{
+			"endpoint": redactURL(endpoint.String()),
+			"objectId": SanitizeLogValue(objectID),
+			"status":   response.Status,
+			"body":     SanitizeBody(string(errBody), 400),
+		})
 		return GalleryPage{}, parseUPnPFault(response.StatusCode, errBody)
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, 4<<20+1))
@@ -144,6 +162,14 @@ func (gallery *GalleryClient) Browse(ctx context.Context, objectID string, start
 	if xml.Unmarshal([]byte(result.Result), &entries) != nil || len(entries.Items)+len(entries.Containers) != number {
 		return GalleryPage{}, errors.New("invalid gallery entries")
 	}
+	DefaultLogHub().Debug("dlna", "图库 Browse 成功", map[string]string{
+		"objectId":   SanitizeLogValue(objectID),
+		"start":      fmt.Sprintf("%d", start),
+		"returned":   fmt.Sprintf("%d", number),
+		"total":      fmt.Sprintf("%d", total),
+		"items":      fmt.Sprintf("%d", len(entries.Items)),
+		"containers": fmt.Sprintf("%d", len(entries.Containers)),
+	})
 	return GalleryPage{Items: entries.Items, Containers: entries.Containers, NumberReturned: number, TotalMatches: total}, nil
 }
 

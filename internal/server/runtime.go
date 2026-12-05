@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -81,21 +82,22 @@ type TaskStatus struct {
 }
 
 type Runtime struct {
-	mu              sync.RWMutex
-	version         string
-	configPath      string
-	config          Config
-	task            TaskStatus
-	cancel          context.CancelFunc
-	pairing         PairingStatus
-	pairCancel      context.CancelFunc
-	activePairing   *lumixsync.Pairing
-	monitorCancel   context.CancelFunc
-	pairRun         uint64
-	discover        func(context.Context) ([]lumixsync.Device, error)
-	probeAddress    func(context.Context, string) (lumixsync.Device, error)
-	pollInterval    time.Duration
-	monitorInterval time.Duration
+	mu               sync.RWMutex
+	version          string
+	configPath       string
+	config           Config
+	logs             *lumixsync.LogHub
+	task             TaskStatus
+	cancel           context.CancelFunc
+	pairing          PairingStatus
+	pairCancel       context.CancelFunc
+	activePairing    *lumixsync.Pairing
+	monitorCancel    context.CancelFunc
+	pairRun          uint64
+	discover         func(context.Context) ([]lumixsync.Device, error)
+	probeAddress     func(context.Context, string) (lumixsync.Device, error)
+	pollInterval     time.Duration
+	monitorInterval  time.Duration
 	camera           *cameraSession
 	runTask          taskRunner
 	galleryMu        sync.Mutex
@@ -116,13 +118,16 @@ func NewRuntime(version, configPath string) (*Runtime, error) {
 	thumbTransport.DisableKeepAlives = true
 	thumbTransport.ResponseHeaderTimeout = 10 * time.Second
 	runtime := &Runtime{
-		version:         version,
-		configPath:      configPath,
-		config:          DefaultConfig(),
-		task:            TaskStatus{State: "idle"},
-		pairing:         PairingStatus{State: "idle", Message: "请先让相机进入等待连接状态。"},
-		discover:        lumixsync.Discover,
-		probeAddress:    func(ctx context.Context, addr string) (lumixsync.Device, error) { return lumixsync.ProbeAddress(ctx, addr, nil) },
+		version:    version,
+		configPath: configPath,
+		config:     DefaultConfig(),
+		logs:       lumixsync.DefaultLogHub(),
+		task:       TaskStatus{State: "idle"},
+		pairing:    PairingStatus{State: "idle", Message: "请先让相机进入等待连接状态。"},
+		discover:   lumixsync.Discover,
+		probeAddress: func(ctx context.Context, addr string) (lumixsync.Device, error) {
+			return lumixsync.ProbeAddress(ctx, addr, nil)
+		},
 		pollInterval:    time.Second,
 		monitorInterval: 3 * time.Second,
 		runTask:         runCameraTask,
@@ -131,22 +136,39 @@ func NewRuntime(version, configPath string) (*Runtime, error) {
 		nasThumbSem:     make(chan struct{}, 2),
 		fnos:            newFnosOpenAPI(""),
 	}
+	runtime.logs.Info("system", "运行时初始化", map[string]string{
+		"version":       version,
+		"configPath":    configPath,
+		"configPresent": fmt.Sprintf("%t", configPath != ""),
+		"goVersion":     goruntime.Version(),
+	})
 	if configPath == "" {
 		return runtime, nil
 	}
 	data, err := os.ReadFile(configPath)
 	if errors.Is(err, os.ErrNotExist) {
+		runtime.logs.Info("system", "未找到配置文件，使用默认配置", map[string]string{"configPath": configPath})
 		return runtime, nil
 	}
 	if err != nil {
+		runtime.logs.Error("system", "读取配置文件失败", map[string]string{"configPath": configPath, "error": err.Error()})
 		return nil, fmt.Errorf("read config: %w", err)
 	}
 	if err := json.Unmarshal(data, &runtime.config); err != nil {
+		runtime.logs.Error("system", "解析配置文件失败", map[string]string{"configPath": configPath, "error": err.Error()})
 		return nil, fmt.Errorf("decode config: %w", err)
 	}
 	if err := runtime.config.Validate(); err != nil {
+		runtime.logs.Error("system", "配置文件校验失败", map[string]string{"configPath": configPath, "error": err.Error()})
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
+	runtime.logs.Info("system", "已加载配置", map[string]string{
+		"cameraAddress":   runtime.config.CameraAddress,
+		"discoveryMethod": runtime.config.DiscoveryMethod,
+		"syncType":        runtime.config.SyncType,
+		"concurrency":     strconv.Itoa(runtime.config.Concurrency),
+		"targetSet":       fmt.Sprintf("%t", runtime.config.TargetDirectory != ""),
+	})
 	return runtime, nil
 }
 
@@ -183,6 +205,7 @@ func (runtime *Runtime) Config() Config {
 
 func (runtime *Runtime) UpdateConfig(config Config) error {
 	if err := config.Validate(); err != nil {
+		runtime.logs.Warn("config", "配置校验失败", map[string]string{"error": err.Error()})
 		return err
 	}
 	runtime.mu.Lock()
@@ -194,8 +217,16 @@ func (runtime *Runtime) UpdateConfig(config Config) error {
 	runtime.config = config
 	if err := runtime.saveConfigLocked(); err != nil {
 		runtime.config = previous
+		runtime.logs.Error("config", "保存配置失败", map[string]string{"error": err.Error()})
 		return err
 	}
+	runtime.logs.Info("config", "配置已更新", map[string]string{
+		"cameraAddress":   config.CameraAddress,
+		"discoveryMethod": config.DiscoveryMethod,
+		"syncType":        config.SyncType,
+		"concurrency":     strconv.Itoa(config.Concurrency),
+		"targetSet":       fmt.Sprintf("%t", config.TargetDirectory != ""),
+	})
 	return nil
 }
 

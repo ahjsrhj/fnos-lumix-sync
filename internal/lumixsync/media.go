@@ -31,6 +31,7 @@ func NewMediaClient(cameraIP, session string, client *http.Client) (*MediaClient
 	}
 	copyClient := *client
 	copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	copyClient = *WithTracing(&copyClient, "media")
 	return &MediaClient{address: address, client: &copyClient, session: session}, nil
 }
 
@@ -52,12 +53,25 @@ func (client *MediaClient) Open(ctx context.Context, rawURL string) (*http.Respo
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errors.New("media request failed")
+		DefaultLogHub().Error("media", "媒体下载请求失败", map[string]string{
+			"url":   redactURL(endpoint.String()),
+			"error": DescribeNetError(err),
+		})
+		return nil, fmt.Errorf("media request failed: %w", err)
 	}
 	if response.StatusCode != http.StatusOK {
 		response.Body.Close()
+		DefaultLogHub().Warn("media", "媒体下载返回非 200", map[string]string{
+			"url":    redactURL(endpoint.String()),
+			"status": response.Status,
+		})
 		return nil, fmt.Errorf("camera media returned HTTP %d", response.StatusCode)
 	}
+	DefaultLogHub().Debug("media", "媒体下载开始", map[string]string{
+		"url":           redactURL(endpoint.String()),
+		"contentType":   response.Header.Get("Content-Type"),
+		"contentLength": lengthText(response.ContentLength),
+	})
 	return response, nil
 }
 

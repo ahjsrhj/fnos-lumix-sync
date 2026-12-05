@@ -8,21 +8,24 @@ import BoardView from './views/board.js'
 import GalleryView from './views/gallery.js'
 import ConnectionView from './views/connection.js'
 import ActivityView from './views/activity.js'
+import LogsView from './views/logs.js'
 import SettingsModal from './views/settings.js'
 
-const routes = { board: '/', gallery: '/gallery', connection: '/connection', activity: '/activity', settings: '/settings' }
-const viewTitles = { board: '总览', gallery: '相机照片', connection: '相机连接', activity: '同步记录' }
+const routes = { board: '/', gallery: '/gallery', connection: '/connection', activity: '/activity', logs: '/logs', settings: '/settings' }
+const viewTitles = { board: '总览', gallery: '相机照片', connection: '相机连接', activity: '同步记录', logs: '详细日志' }
 const viewHints = {
   board: '连接相机 · 选择目录 · 增量备份',
   gallery: '浏览相机 SD 卡，勾选或增量同步',
   connection: '局域网配对一次即可同步',
   activity: '同步进度与脱敏记录',
+  logs: '连接与同步的逐步诊断记录',
 }
 const navItems = [
   { key: 'board', label: '总览', icon: 'grid' },
   { key: 'gallery', label: '相机照片', icon: 'image' },
   { key: 'connection', label: '相机连接', icon: 'camera' },
   { key: 'activity', label: '同步记录', icon: 'activity' },
+  { key: 'logs', label: '详细日志', icon: 'server' },
 ]
 
 function applyTheme(theme) {
@@ -38,7 +41,7 @@ function systemTheme() {
 
 function basePath() {
   return location.pathname
-    .replace(/\/(gallery|connection|activity|settings)\/?$/, '')
+    .replace(/\/(gallery|connection|activity|settings|logs)\/?$/, '')
     .replace(/\/+$/, '')
 }
 
@@ -166,7 +169,9 @@ const App = {
             :load-gallery="loadGallery" :thumb-url="thumbUrl" :delete-photos="deleteGalleryPhotos"
             @start-task="onGallerySync" @open-connection="switchView('connection')" @edit-settings="openSettings"/>
           <ConnectionView v-else-if="ui.view === 'connection'" key="connection" :pairing="pairing" :config="config"
-            @pair="pairingAction('start')" @cancel="pairingAction('cancel')" @edit="openSettings"/>
+            @pair="pairingAction('start')" @cancel="pairingAction('cancel')" @edit="openSettings" @logs="switchView('logs')"/>
+          <LogsView v-else-if="ui.view === 'logs'" key="logs" :load-logs="loadLogs" :stream-url="logStreamUrl"
+            :clear-logs="clearLogs" :run-connection-test="runConnectionTest"/>
           <ActivityView v-else key="activity" :task="task" :config="config" :host="host" @cancel="cancelTask" @open-folder="openTargetFolder" @start="startTask()"/>
         </Transition>
       </main>
@@ -203,9 +208,9 @@ const App = {
     </div>
   </div>
 `,
-  components: { UiIcon, BoardView, GalleryView, ConnectionView, ActivityView, SettingsModal },
+  components: { UiIcon, BoardView, GalleryView, ConnectionView, ActivityView, LogsView, SettingsModal },
   setup() {
-    const { config, fsContext, pairing, task, health, error, setLanguage, loadConfig, loadFsContext, listFsDir, createFsDir, refresh, saveConfig, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, deleteGalleryPhotos } = useLumixApi()
+    const { config, fsContext, pairing, task, health, error, setLanguage, loadConfig, loadFsContext, listFsDir, createFsDir, refresh, saveConfig, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, deleteGalleryPhotos, loadLogs, logStreamUrl, clearLogs, runConnectionTest } = useLumixApi()
     const host = reactive({ connected: false, theme: 'light', language: '' })
     const appBasePath = basePath()
     const scrolled = ref(false)
@@ -328,7 +333,7 @@ const App = {
     return {
       ui, config, fsContext, host, appBasePath, pairing, task, health, error, formatTime, formatClock, navItems, viewTitles, viewHints,
       scrolled, pairingActive, pairingLabel, manualRefresh, dismissToast,
-      refresh, saveConfig, loadFsContext, listFsDir, createFsDir, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, deleteGalleryPhotos, onGallerySync, openTargetFolder,
+      refresh, saveConfig, loadFsContext, listFsDir, createFsDir, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, deleteGalleryPhotos, loadLogs, logStreamUrl, clearLogs, runConnectionTest, onGallerySync, openTargetFolder,
       switchView: pushView,
       openSettings: openSettings,
       closeSettings: closeSettings,

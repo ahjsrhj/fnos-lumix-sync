@@ -98,13 +98,17 @@ func HandlerWithBasePath(version string, runtime *Runtime, defaultBasePath strin
 				return
 			}
 			writeJSON(response, http.StatusOK, runtime.Diagnostics())
+		case "/api/logs", "/api/logs/stream":
+			handleLogs(response, request, runtime)
+		case "/api/connection-test":
+			handleConnectionTest(response, request, runtime)
 		case "/auth-callback", "/auth-callback/":
 			if request.Method != http.MethodGet && request.Method != http.MethodHead {
 				methodNotAllowed(response, http.MethodGet, http.MethodHead)
 				return
 			}
 			serveHTML(response, request, authCallbackShell, resolveBasePath(request, hasGatewayPrefix, defaultBasePath))
-		case "", "/", "/gallery", "/connection", "/activity", "/settings":
+		case "", "/", "/gallery", "/connection", "/activity", "/settings", "/logs":
 			if request.Method != http.MethodGet && request.Method != http.MethodHead {
 				methodNotAllowed(response, http.MethodGet, http.MethodHead)
 				return

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +33,10 @@ func (runtime *Runtime) StartPairing() error {
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
 	if runtime.pairCancel != nil || runtime.task.State == "running" {
+		runtime.logs.Warn("pairing", "启动配对被拒绝", map[string]string{
+			"pairingInProgress": fmt.Sprintf("%t", runtime.pairCancel != nil),
+			"taskState":         runtime.task.State,
+		})
 		return errors.New("pairing already in progress")
 	}
 	if runtime.monitorCancel != nil {
@@ -49,6 +54,12 @@ func (runtime *Runtime) StartPairing() error {
 		message = "正在连接指定地址的相机。"
 	}
 	runtime.pairing = PairingStatus{State: "discovering", Message: message}
+	runtime.logs.Info("pairing", "启动配对流程", map[string]string{
+		"run":           strconv.FormatUint(run, 10),
+		"cameraAddress": lumixsync.SanitizeLogValue(runtime.config.CameraAddress),
+		"mode":          map[bool]string{true: "manual", false: "ssdp"}[strings.TrimSpace(runtime.config.CameraAddress) != ""],
+		"timeout":       "2m",
+	})
 	go runtime.runPairing(ctx, run)
 	return nil
 }
@@ -59,6 +70,7 @@ func (runtime *Runtime) CancelPairing() bool {
 		runtime.mu.Unlock()
 		return false
 	}
+	runtime.logs.Info("pairing", "用户取消配对", map[string]string{"run": strconv.FormatUint(runtime.pairRun, 10)})
 	active := runtime.activePairing
 	runtime.activePairing = nil
 	runtime.pairCancel()
@@ -110,27 +122,59 @@ func (runtime *Runtime) setActivePairing(run uint64, pairing *lumixsync.Pairing)
 func (runtime *Runtime) resolvePairingDevice(ctx context.Context) (lumixsync.Device, string) {
 	manualAddr := strings.TrimSpace(runtime.Config().CameraAddress)
 	if manualAddr != "" {
+		runtime.logs.Info("pairing", "使用手动地址探测相机", map[string]string{"address": lumixsync.SanitizeLogValue(manualAddr)})
 		device, err := runtime.probeAddress(ctx, manualAddr)
 		if err != nil {
+			runtime.logs.Error("pairing", "手动地址探测失败", map[string]string{
+				"address": lumixsync.SanitizeLogValue(manualAddr),
+				"error":   lumixsync.DescribeError(err),
+			})
 			return lumixsync.Device{}, "无法连接指定地址的相机，请确认地址正确且相机处于等待连接状态。"
 		}
+		runtime.logs.Info("pairing", "手动地址探测成功", map[string]string{
+			"address":       device.Address,
+			"model":         device.Model,
+			"udn":           device.UDN,
+			"controlOrigin": device.ControlOrigin(),
+			"dlnaOrigin":    device.DLNAOrigin(),
+			"capability":    device.Capability,
+		})
 		return device, ""
 	}
+	runtime.logs.Info("pairing", "开始 SSDP 自动发现相机", nil)
 	devices, err := runtime.discover(ctx)
 	if err != nil {
+		runtime.logs.Error("pairing", "SSDP 发现失败", map[string]string{"error": lumixsync.DescribeError(err)})
 		return lumixsync.Device{}, "发现相机失败或已超时，请检查局域网。"
 	}
+	runtime.logs.Info("pairing", "SSDP 发现完成", map[string]string{"devices": strconv.Itoa(len(devices))})
 	if len(devices) == 0 {
 		return lumixsync.Device{}, "未发现相机；请确认相机处于连接模式且与 NAS 网络互通，或在设置中填写相机 IP。"
 	}
 	if len(devices) != 1 {
+		names := make([]string, 0, len(devices))
+		for _, device := range devices {
+			names = append(names, device.Address+" "+device.Model)
+		}
+		runtime.logs.Warn("pairing", "发现多台相机，无法自动选择", map[string]string{"devices": strings.Join(names, " | ")})
 		return lumixsync.Device{}, "发现多台相机，暂不自动选择，请仅开启一台或在设置中指定相机 IP 后重试。"
 	}
+	runtime.logs.Info("pairing", "已选定相机", map[string]string{
+		"address":       devices[0].Address,
+		"model":         devices[0].Model,
+		"udn":           devices[0].UDN,
+		"controlOrigin": devices[0].ControlOrigin(),
+		"capability":    devices[0].Capability,
+	})
 	return devices[0], ""
 }
 
 func (runtime *Runtime) runPairing(ctx context.Context, run uint64) {
 	fail := func(message string) {
+		runtime.logs.Error("pairing", "配对失败", map[string]string{
+			"run":     strconv.FormatUint(run, 10),
+			"message": message,
+		})
 		runtime.updatePairing(run, PairingStatus{State: "error", Message: message}, true)
 	}
 	device, errMsg := runtime.resolvePairingDevice(ctx)
@@ -140,11 +184,17 @@ func (runtime *Runtime) runPairing(ctx context.Context, run uint64) {
 	}
 	id, err := runtime.clientID()
 	if err != nil {
+		runtime.logs.Error("pairing", "读取客户端身份失败", map[string]string{"error": lumixsync.DescribeError(err)})
 		fail("无法保存客户端身份，请检查应用数据目录权限。")
 		return
 	}
+	runtime.logs.Info("pairing", "客户端身份就绪", map[string]string{"clientId": id})
 	client, err := lumixsync.NewClient(device.ControlOrigin(), nil)
 	if err != nil {
+		runtime.logs.Error("pairing", "相机控制地址无效", map[string]string{
+			"controlOrigin": lumixsync.SanitizeLogValue(device.ControlOrigin()),
+			"error":         lumixsync.DescribeError(err),
+		})
 		fail("相机地址无效。")
 		return
 	}
@@ -160,12 +210,24 @@ func (runtime *Runtime) runPairing(ctx context.Context, run uint64) {
 
 	// LUMIX Sync calls req_acc_g once before entering the req_acc_e poll loop,
 	// reusing the same encrypted client ID and name across ok_under_research and ok_under_research_no_msg.
+	runtime.logs.Info("pairing", "协商配对密钥 (req_acc_g)", map[string]string{
+		"controlOrigin": device.ControlOrigin(),
+		"clientName":    lumixsync.DefaultClientName,
+		"capability":    device.Capability,
+		"encrypted":     fmt.Sprintf("%t", device.SupportsEncryptedPairing()),
+	})
 	pairing, err := client.BeginForDevice(ctx, id, lumixsync.DefaultClientName, device)
 	if err != nil {
+		runtime.logs.Error("pairing", "配对密钥协商失败", map[string]string{
+			"error": lumixsync.DescribeError(err),
+			"ctx":   lumixsync.DescribeError(ctx.Err()),
+		})
 		fail("相机认证请求失败，请确认相机仍在等待连接。")
 		return
 	}
+	runtime.logs.Info("pairing", "配对密钥协商成功，开始轮询相机确认", map[string]string{"interval": runtime.pollInterval.String()})
 	if !runtime.setActivePairing(run, pairing) {
+		runtime.logs.Warn("pairing", "配对轮次已过期，放弃本次配对", map[string]string{"run": strconv.FormatUint(run, 10)})
 		return
 	}
 
@@ -174,9 +236,16 @@ func (runtime *Runtime) runPairing(ctx context.Context, run uint64) {
 		pollInterval = time.Second
 	}
 
+	pollCount := 0
 	for {
 		result, err := pairing.Poll(ctx)
+		pollCount++
 		if err != nil {
+			runtime.logs.Error("pairing", "配对轮询返回错误", map[string]string{
+				"poll":  strconv.Itoa(pollCount),
+				"error": lumixsync.DescribeError(err),
+				"ctx":   lumixsync.DescribeError(ctx.Err()),
+			})
 			switch {
 			case ctx.Err() != nil:
 				cancelCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -195,10 +264,21 @@ func (runtime *Runtime) runPairing(ctx context.Context, run uint64) {
 			return
 		}
 		if result.State == "connected" {
+			// Never let the session token reach the diagnostic log.
+			lumixsync.RegisterSecret(result.Session)
+			runtime.logs.Info("pairing", "相机已确认配对", map[string]string{
+				"poll":        strconv.Itoa(pollCount),
+				"cameraName":  lumixsync.SanitizeLogValue(result.CameraName),
+				"cameraMode":  lumixsync.SanitizeLogValue(result.Mode),
+				"hasSession":  fmt.Sprintf("%t", result.Session != ""),
+				"sessionSize": strconv.Itoa(len(result.Session)),
+			})
 			if _, err := client.GetState(ctx, result.Session); err != nil {
+				runtime.logs.Error("pairing", "读取相机会话状态失败", map[string]string{"error": lumixsync.DescribeError(err)})
 				fail("相机会话状态读取失败。")
 				return
 			}
+			runtime.logs.Info("pairing", "相机会话状态正常", map[string]string{"camera": name})
 			if device.Name == "" && result.CameraName != "" {
 				device.Name = result.CameraName
 			}
@@ -229,13 +309,26 @@ func (runtime *Runtime) runPairing(ctx context.Context, run uint64) {
 				go runtime.monitorConnection(monitorCtx, run, client, result.Session)
 			}
 			runtime.mu.Unlock()
+			runtime.logs.Info("pairing", "配对完成，已启动心跳监测", map[string]string{
+				"camera":   name,
+				"mode":     result.Mode,
+				"interval": runtime.monitorInterval.String(),
+			})
 			return
 		}
 		if result.State == "awaiting_confirmation" {
+			runtime.logs.Info("pairing", "相机要求屏幕确认", map[string]string{
+				"poll":    strconv.Itoa(pollCount),
+				"message": lumixsync.SanitizeLogValue(result.Message),
+			})
 			status.State = "awaiting_confirmation"
 			status.Message = "请在相机屏幕上确认连接。"
 			runtime.updatePairing(run, status, false)
 		} else if status.State != "awaiting_confirmation" {
+			runtime.logs.Debug("pairing", "等待相机响应", map[string]string{
+				"poll":  strconv.Itoa(pollCount),
+				"state": result.State,
+			})
 			status.State = "pairing"
 			status.Message = "正在等待相机响应连接请求。"
 			runtime.updatePairing(run, status, false)
@@ -264,9 +357,11 @@ func (runtime *Runtime) monitorConnection(ctx context.Context, run uint64, clien
 
 	const maxConsecutiveFailures = 3
 	failures := 0
+	runtime.logs.Info("monitor", "心跳监测已启动", map[string]string{"interval": interval.String(), "sessionPresent": fmt.Sprintf("%t", session != "")})
 	for {
 		select {
 		case <-ctx.Done():
+			runtime.logs.Info("monitor", "心跳监测已停止", nil)
 			return
 		case <-ticker.C:
 		}
@@ -277,12 +372,15 @@ func (runtime *Runtime) monitorConnection(ctx context.Context, run uint64, clien
 			return
 		}
 		checkCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		started := time.Now()
 		_, err := client.GetState(checkCtx, session)
 		cancel()
 		if ctx.Err() != nil {
+			runtime.logs.Info("monitor", "心跳监测被取消", nil)
 			return
 		}
 		if err == nil {
+			runtime.logs.Debug("monitor", "心跳成功", map[string]string{"elapsed": time.Since(started).Round(time.Millisecond).String()})
 			failures = 0
 			runtime.mu.Lock()
 			if runtime.pairRun == run && !runtime.pairing.Connected {
@@ -293,9 +391,19 @@ func (runtime *Runtime) monitorConnection(ctx context.Context, run uint64, clien
 			continue
 		}
 		failures++
+		runtime.logs.Warn("monitor", "心跳失败", map[string]string{
+			"failure": strconv.Itoa(failures),
+			"max":     strconv.Itoa(maxConsecutiveFailures),
+			"elapsed": time.Since(started).Round(time.Millisecond).String(),
+			"error":   lumixsync.DescribeError(err),
+		})
 		if failures >= maxConsecutiveFailures {
 			runtime.mu.Lock()
 			if runtime.pairRun == run {
+				runtime.logs.Error("monitor", "相机会话已断开（连续心跳失败）", map[string]string{
+					"failures": strconv.Itoa(failures),
+					"error":    lumixsync.DescribeError(err),
+				})
 				runtime.pairing.Connected = false
 				runtime.pairing.Message = "相机会话已断开，请确认相机在线后重新配对。"
 				if runtime.monitorCancel != nil {

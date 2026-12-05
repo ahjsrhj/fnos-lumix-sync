@@ -7,7 +7,7 @@ export default {
   name: 'ConnectionView',
   components: { UiIcon },
   props: { pairing: Object, config: Object },
-  emits: ['edit', 'pair', 'cancel'],
+  emits: ['edit', 'pair', 'cancel', 'logs'],
   setup(props) {
     const active = computed(() => ['discovering', 'pairing', 'awaiting_confirmation'].includes(props.pairing.state))
     const steps = computed(() => {
@@ -37,6 +37,7 @@ export default {
         {{ pairingLabel(pairing) }}
       </span>
       <button class="btn btn-ghost btn-sm" @click="$emit('edit')"><UiIcon name="settings"/>连接设置</button>
+      <button class="btn btn-ghost btn-sm" @click="$emit('logs')"><UiIcon name="server"/>查看详细日志</button>
     </div>
   </header>
 

@@ -30,7 +30,7 @@ func TestRoutes(t *testing.T) {
 			t.Fatalf("%s: content type %q", path, contentType)
 		}
 	}
-	for _, path := range []string{"/app/lumixsync", "/app/lumixsync/", "/app/lumixsync/gallery", "/app/lumixsync/connection", "/app/lumixsync/activity", "/app/lumixsync/settings"} {
+	for _, path := range []string{"/app/lumixsync", "/app/lumixsync/", "/app/lumixsync/gallery", "/app/lumixsync/connection", "/app/lumixsync/activity", "/app/lumixsync/logs", "/app/lumixsync/settings"} {
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
 		body := response.Body.String()

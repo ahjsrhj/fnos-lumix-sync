@@ -116,8 +116,20 @@ func (runtime *Runtime) BrowseGallery(ctx context.Context, objectID string, star
 
 	ip, err := resolveCameraIP(ctx, camera.device.Host())
 	if err != nil {
+		runtime.logs.Error("gallery", "解析相机地址失败", map[string]string{
+			"host":  lumixsync.SanitizeLogValue(camera.device.Host()),
+			"error": lumixsync.DescribeError(err),
+		})
 		return GalleryResponse{}, errors.New("相机地址不可达。")
 	}
+	runtime.logs.Debug("gallery", "开始浏览相机图库", map[string]string{
+		"objectId": lumixsync.SanitizeLogValue(objectID),
+		"start":    strconv.Itoa(start),
+		"limit":    strconv.Itoa(limit),
+		"order":    order,
+		"camera":   camera.device.Address,
+		"ip":       ip.String(),
+	})
 
 	cameraClient, err := lumixsync.NewClient(camera.device.ControlOrigin(), nil)
 	if err != nil {
@@ -131,8 +143,13 @@ func (runtime *Runtime) BrowseGallery(ctx context.Context, objectID string, star
 	if needPlayback {
 		if err := cameraClient.EnsurePlaybackReady(ctx, camera.token); err != nil {
 			log.Printf("gallery playback switch failed: %s", sanitizeLogError(err, camera.token))
+			runtime.logs.Error("gallery", "切换回放模式失败", map[string]string{
+				"error": sanitizeLogError(err, camera.token),
+				"ctx":   lumixsync.DescribeError(ctx.Err()),
+			})
 			return GalleryResponse{}, errors.New("无法切换相机到回放模式，请确认相机在线且未在拍摄。")
 		}
+		runtime.logs.Info("gallery", "相机已处于回放模式", nil)
 		runtime.galleryMu.Lock()
 		runtime.playbackReadyRun = run
 		runtime.galleryMu.Unlock()
