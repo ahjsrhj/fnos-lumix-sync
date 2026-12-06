@@ -151,7 +151,6 @@ func (e *Engine) Sync(ctx context.Context) (Progress, error) {
 	if err := validateTargetDir(e.config.TargetDir); err != nil {
 		return Progress{}, err
 	}
-	e.restoreRecordedModTimes()
 	local, err := buildLocalSnapshot(e.config.TargetDir, e.config.CameraID, e.store)
 	if err != nil {
 		return Progress{}, fmt.Errorf("inspect local directory: %w", err)
@@ -458,11 +457,9 @@ func (e *Engine) syncItem(ctx context.Context, item MediaItem, local *localSnaps
 	now := time.Now().UTC()
 	record, exists := e.store.Get(key)
 	if exists && record.Status == StatusCompleted && isWithin(e.config.TargetDir, record.TargetPath) && fileMatches(record.TargetPath, item.Size) {
-		e.restoreModTime(record.TargetPath, item.DateWithMS)
 		return syncSkipped, nil
 	}
 	if existingPath, ok := local.claimDiskFile(key, item); ok {
-		e.restoreModTime(existingPath, item.DateWithMS)
 		if !exists {
 			record = ItemRecord{Key: key, CameraID: e.config.CameraID, DiscoveredAt: now}
 		}
@@ -557,29 +554,6 @@ func (e *Engine) syncItem(ctx context.Context, item MediaItem, local *localSnaps
 	return syncCompleted, nil
 }
 
-// restoreRecordedModTimes repairs files downloaded by older versions that did
-// not preserve the camera's capture time. It only touches completed records
-// whose file still matches the recorded size.
-func (e *Engine) restoreRecordedModTimes() {
-	for _, record := range e.store.List() {
-		if record.CameraID != e.config.CameraID || record.Status != StatusCompleted {
-			continue
-		}
-		if record.TargetPath == "" || !isWithin(e.config.TargetDir, record.TargetPath) || !fileMatches(record.TargetPath, record.Size) {
-			continue
-		}
-		e.restoreModTime(record.TargetPath, record.DateWithMS)
-	}
-}
-
-func (e *Engine) restoreModTime(path, raw string) {
-	modifiedAt, ok := parseMediaModifiedAt(raw)
-	if !ok {
-		return
-	}
-	_ = setFileModTime(path, modifiedAt)
-}
-
 // parseMediaModifiedAt accepts RFC3339 timestamps as well as the local
 // wall-clock timestamps emitted by LUMIX cameras. Some models append an invalid
 // offset such as "+127:127"; in that case the local date and time are still
@@ -619,17 +593,6 @@ func mediaLocalDateTimePrefix(raw string) string {
 		}
 	}
 	return prefix
-}
-
-func setFileModTime(path string, modifiedAt time.Time) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if info.ModTime().Equal(modifiedAt) {
-		return nil
-	}
-	return os.Chtimes(path, modifiedAt, modifiedAt)
 }
 
 // retryDelay grows the wait between download attempts exponentially so an overloaded

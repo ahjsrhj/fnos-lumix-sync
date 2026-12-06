@@ -118,7 +118,7 @@ func TestSyncPreservesCameraModificationTime(t *testing.T) {
 	}
 }
 
-func TestSyncRepairsRecordedModificationTimeWithoutDownloadingAgain(t *testing.T) {
+func TestSyncDoesNotRewriteExistingFileModificationTime(t *testing.T) {
 	items := []MediaItem{{
 		ImageID:          "one",
 		OriginalFileName: "one.jpg",
@@ -126,29 +126,27 @@ func TestSyncRepairsRecordedModificationTimeWithoutDownloadingAgain(t *testing.T
 		DateWithMS:       "2026-06-19T16:48:51",
 	}}
 	engine, _, root, source := newEngineFixture(t, items, map[string][]byte{"one": []byte("abc")})
-	engine.config.Mode = ModeIncremental
 	if _, err := engine.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(root, "photos", "one.jpg")
-	wrongTime := time.Date(2026, 12, 6, 12, 0, 0, 0, time.Local)
-	if err := os.Chtimes(path, wrongTime, wrongTime); err != nil {
+	existingTime := time.Date(2020, 1, 2, 3, 4, 5, 0, time.Local)
+	if err := os.Chtimes(path, existingTime, existingTime); err != nil {
 		t.Fatal(err)
 	}
 	progress, err := engine.Sync(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if progress.Discovered != 0 || source.calls["one"] != 1 {
-		t.Fatalf("expected no-op incremental sync, got %+v calls=%v", progress, source.calls)
+	if progress.Skipped != 1 || source.calls["one"] != 1 {
+		t.Fatalf("expected existing file to be skipped, got %+v calls=%v", progress, source.calls)
 	}
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := time.Date(2026, 6, 19, 16, 48, 51, 0, time.Local)
-	if info.ModTime().Unix() != want.Unix() {
-		t.Fatalf("modified time = %v, want %v", info.ModTime(), want)
+	if info.ModTime().Unix() != existingTime.Unix() {
+		t.Fatalf("existing modified time changed: got %v want %v", info.ModTime(), existingTime)
 	}
 }
 
