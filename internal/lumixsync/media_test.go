@@ -1,6 +1,7 @@
 package lumixsync
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -34,6 +36,138 @@ func TestMediaStreamAndHeaders(t *testing.T) {
 	body, err := io.ReadAll(response.Body)
 	if err != nil || string(body) != "image" {
 		t.Fatalf("invalid stream %q: %v", body, err)
+	}
+}
+
+// TestMediaSendsExactSessionHeaderOnTheWire asserts the bytes on the socket, not
+// the map seen by a RoundTripper: Header.Set would canonicalize X-SESSION_ID to
+// X-Session_id, and LUMIX Sync sends the upper-case spelling verbatim.
+func TestMediaSendsExactSessionHeaderOnTheWire(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	raw := make(chan string, 1)
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		var request strings.Builder
+		for {
+			line, readErr := reader.ReadString('\n')
+			request.WriteString(line)
+			if readErr != nil || line == "\r\n" {
+				break
+			}
+		}
+		raw <- request.String()
+		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nimage"))
+	}()
+	client, err := NewMediaClient("127.0.0.1", "session", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := client.Open(context.Background(), "http://"+listener.Addr().String()+"/photo.jpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	select {
+	case wire := <-raw:
+		if !strings.Contains(wire, "X-SESSION_ID: session\r\n") {
+			t.Fatalf("session header was not sent verbatim:\n%s", wire)
+		}
+		if strings.Contains(wire, "X-Session_id") {
+			t.Fatalf("session header was canonicalized:\n%s", wire)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("camera request never arrived")
+	}
+}
+
+func TestIdleTimeoutBodyNormalEOFCancelsRequest(t *testing.T) {
+	cancelled := false
+	body := &idleTimeoutBody{
+		body:    io.NopCloser(strings.NewReader("image")),
+		cancel:  func() { cancelled = true },
+		timeout: time.Second,
+	}
+	if _, err := io.ReadAll(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !cancelled {
+		t.Fatal("normal response completion leaked the request context")
+	}
+}
+
+func TestMediaKeepaliveFiresOncePerSecondAndNotOnFailure(t *testing.T) {
+	var calls int32
+	body := &idleTimeoutBody{
+		body:    io.NopCloser(strings.NewReader("image")),
+		cancel:  func() {},
+		timeout: time.Second,
+		ctx:     context.Background(),
+		keepalive: func(context.Context) {
+			atomic.AddInt32(&calls, 1)
+		},
+		lastTick: time.Now().Unix(),
+	}
+	if _, err := io.ReadAll(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("keepalive fired %d times within the same wall-clock second", got)
+	}
+
+	stale := &idleTimeoutBody{
+		body:    io.NopCloser(strings.NewReader("image")),
+		cancel:  func() {},
+		timeout: time.Second,
+		ctx:     context.Background(),
+		keepalive: func(context.Context) {
+			atomic.AddInt32(&calls, 1)
+		},
+		lastTick: time.Now().Unix() - 1,
+	}
+	if _, err := io.ReadAll(stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := stale.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("expected exactly one keepalive after the second changed, got %d", got)
+	}
+}
+
+func TestMediaKeepaliveFailureDoesNotAbortTransfer(t *testing.T) {
+	body := &idleTimeoutBody{
+		body:    io.NopCloser(strings.NewReader("image")),
+		cancel:  func() {},
+		timeout: time.Second,
+		ctx:     context.Background(),
+		keepalive: func(context.Context) {
+			// A busy camera must not surface as a read error; LUMIX Sync's
+			// callback just returns and retries on the next second.
+		},
+		lastTick: time.Now().Unix() - 1,
+	}
+	data, err := io.ReadAll(body)
+	if err != nil || string(data) != "image" {
+		t.Fatalf("keepalive disrupted the transfer: %q %v", data, err)
+	}
+	if err := body.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 

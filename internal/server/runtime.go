@@ -133,7 +133,7 @@ func NewRuntime(version, configPath string) (*Runtime, error) {
 			return lumixsync.ProbeAddress(ctx, addr, nil)
 		},
 		pollInterval:    time.Second,
-		monitorInterval: 3 * time.Second,
+		monitorInterval: time.Second,
 		runTask:         runCameraTask,
 		thumbClient:     &http.Client{Transport: thumbTransport, Timeout: 20 * time.Second},
 		thumbSem:        make(chan struct{}, 1),

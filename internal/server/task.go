@@ -262,6 +262,23 @@ func runCameraTask(ctx context.Context, config Config, camera cameraSession, sta
 	if err != nil {
 		return syncengine.Progress{}, err
 	}
+	// LUMIX Sync keeps the camera session alive during a transfer from the media
+	// read loop itself (C5/a's progress callback issues getstate once per second
+	// and reads pause while it runs), while service/c.v() skips the global poll
+	// for the whole transfer. Wiring the same keepalive here, and letting
+	// monitorConnection stand down while the task runs, keeps a single request
+	// stream on the camera instead of two concurrent ones.
+	media.SetKeepalive(func(keepCtx context.Context) {
+		stateCtx, cancel := context.WithTimeout(keepCtx, 4*time.Second)
+		defer cancel()
+		if _, err := cameraClient.GetState(stateCtx, camera.token); err != nil {
+			// A busy or failed keepalive must not abort the transfer: LUMIX
+			// Sync's callback simply returns and retries on the next second.
+			lumixsync.DefaultLogHub().Debug("sync", "传输期保活未取得状态", map[string]string{
+				"error": lumixsync.DescribeError(err),
+			})
+		}
+	})
 	store, err := syncengine.OpenStore(statePath)
 	if err != nil {
 		return syncengine.Progress{}, err

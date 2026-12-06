@@ -22,6 +22,7 @@ type MediaClient struct {
 	client      *http.Client
 	session     string
 	idleTimeout time.Duration
+	keepalive   func(context.Context)
 }
 
 func NewMediaClient(cameraIP, session string, client *http.Client) (*MediaClient, error) {
@@ -42,6 +43,16 @@ func NewMediaClient(cameraIP, session string, client *http.Client) (*MediaClient
 	return &MediaClient{address: address, client: &copyClient, session: session, idleTimeout: 30 * time.Second}, nil
 }
 
+// SetKeepalive installs a callback that runs from inside the media read loop at
+// most once per wall-clock second, after a successful read. LUMIX Sync keeps the
+// camera session alive this way during a transfer: C5/a's progress callback
+// compares System.currentTimeMillis()/1000 and synchronously issues getstate when
+// the second changes, so media reads pause while the command is in flight and the
+// camera never sees two concurrent request streams.
+func (client *MediaClient) SetKeepalive(keepalive func(context.Context)) {
+	client.keepalive = keepalive
+}
+
 func (client *MediaClient) Open(ctx context.Context, rawURL string) (*http.Response, error) {
 	endpoint, err := client.parseURL(rawURL)
 	if err != nil {
@@ -54,9 +65,7 @@ func (client *MediaClient) Open(ctx context.Context, rawURL string) (*http.Respo
 		return nil, errors.New("invalid media request")
 	}
 	request.Header.Set("User-Agent", "LUMIX Sync")
-	if client.session != "" {
-		request.Header.Set("X-SESSION_ID", client.session)
-	}
+	setCameraSessionHeader(request, client.session)
 	response, err := client.client.Do(request)
 	if err != nil {
 		cancel()
@@ -79,10 +88,16 @@ func (client *MediaClient) Open(ctx context.Context, rawURL string) (*http.Respo
 		return nil, fmt.Errorf("camera media returned HTTP %d", response.StatusCode)
 	}
 	response.Body = &idleTimeoutBody{
-		body:    response.Body,
-		cancel:  cancel,
-		timeout: client.idleTimeout,
-		url:     redactURL(endpoint.String()),
+		body:      response.Body,
+		cancel:    cancel,
+		timeout:   client.idleTimeout,
+		url:       redactURL(endpoint.String()),
+		ctx:       ctx,
+		keepalive: client.keepalive,
+		// Seed the second tracker so the first read does not immediately spend
+		// a keepalive; C5/a's callback only fires once the wall-clock second
+		// actually changes.
+		lastTick: time.Now().Unix(),
 	}
 	DefaultLogHub().Debug("media", "媒体下载开始", map[string]string{
 		"url":           redactURL(endpoint.String()),
@@ -109,15 +124,18 @@ func (client *MediaClient) parseURL(rawURL string) (*url.URL, error) {
 // bytes for longer than the configured interval. A total transfer deadline would
 // incorrectly fail large RAW files on slower camera Wi-Fi links.
 type idleTimeoutBody struct {
-	body    io.ReadCloser
-	cancel  context.CancelFunc
-	timeout time.Duration
-	url     string
+	body      io.ReadCloser
+	cancel    context.CancelFunc
+	timeout   time.Duration
+	url       string
+	ctx       context.Context
+	keepalive func(context.Context)
 
 	mu       sync.Mutex
 	timer    *time.Timer
 	closed   bool
 	timedOut bool
+	lastTick int64
 }
 
 func (body *idleTimeoutBody) Read(buffer []byte) (int, error) {
@@ -141,7 +159,21 @@ func (body *idleTimeoutBody) Read(buffer []byte) (int, error) {
 		body.timer = nil
 	}
 	timedOut := body.timedOut
+	keepalive := body.keepalive
+	ctx := body.ctx
+	tick := int64(0)
+	if keepalive != nil && count > 0 && !timedOut {
+		// Match C5/a: compare whole wall-clock seconds and fire once per
+		// second, synchronously, so reads pause while getstate is in flight.
+		if second := time.Now().Unix(); second != body.lastTick {
+			body.lastTick = second
+			tick = second
+		}
+	}
 	body.mu.Unlock()
+	if tick != 0 {
+		keepalive(ctx)
+	}
 	if err != nil && timedOut {
 		return count, fmt.Errorf("%w for %s: %v", ErrMediaStalled, body.timeout, err)
 	}

@@ -119,7 +119,7 @@ func TestPairingWorkflowReusesKeyAndMonitorsConnection(t *testing.T) {
 	t.Fatalf("connection monitor did not detect camera disconnect: %+v", runtime.PairingStatus())
 }
 
-func TestMonitorKeepsHeartbeatDuringSync(t *testing.T) {
+func TestMonitorStandsDownDuringSync(t *testing.T) {
 	var calls int32
 	camera := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		atomic.AddInt32(&calls, 1)
@@ -141,8 +141,36 @@ func TestMonitorKeepsHeartbeatDuringSync(t *testing.T) {
 	checkCtx, checkCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	runtime.monitorConnection(checkCtx, runtime.pairRun, client, "session")
 	checkCancel()
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("global monitor polled %d times during a transfer; the transfer keepalive owns the session", got)
+	}
+}
+
+func TestMonitorTreatsCameraBusyAsFailure(t *testing.T) {
+	var calls int32
+	camera := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		fmt.Fprint(response, "<camrply><result>err_busy</result></camrply>")
+	}))
+	defer camera.Close()
+
+	runtime, _ := NewRuntime("test", filepath.Join(t.TempDir(), "config.json"))
+	defer runtime.Close()
+	runtime.monitorInterval = 10 * time.Millisecond
+	runtime.pairing = PairingStatus{State: "paired", Paired: true, Connected: true}
+	client, err := lumixsync.NewClient(camera.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	checkCtx, checkCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	runtime.monitorConnection(checkCtx, runtime.pairRun, client, "session")
+	checkCancel()
 	if got := atomic.LoadInt32(&calls); got == 0 {
-		t.Fatal("heartbeat stopped while sync was running")
+		t.Fatal("busy camera was not polled")
+	}
+	if runtime.PairingStatus().Connected {
+		t.Fatal("camera busy response was treated as a live session")
 	}
 }
 

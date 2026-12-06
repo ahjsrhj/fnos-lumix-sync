@@ -31,6 +31,7 @@ var (
 	ErrOthersRequesting = errors.New("another device is requesting pairing with the camera")
 	ErrPairingRejected  = errors.New("camera rejected pairing")
 	ErrUnsupported      = errors.New("camera does not support encrypted pairing")
+	ErrCameraBusy       = errors.New("camera is busy")
 )
 
 type PairingMode int
@@ -363,10 +364,17 @@ func (client *Client) GetState(ctx context.Context, session string) (string, err
 	var state struct {
 		Result string `xml:"result"`
 	}
-	if xml.Unmarshal([]byte(body), &state) != nil || !strings.EqualFold(strings.TrimSpace(state.Result), "ok") {
+	if xml.Unmarshal([]byte(body), &state) != nil {
+		return "", errors.New("invalid camera state response")
+	}
+	switch {
+	case strings.EqualFold(strings.TrimSpace(state.Result), "ok"):
+		return body, nil
+	case strings.EqualFold(strings.TrimSpace(state.Result), "err_busy"):
+		return body, ErrCameraBusy
+	default:
 		return "", errors.New("camera rejected state request")
 	}
-	return body, nil
 }
 
 func (client *Client) GetCapability(ctx context.Context, session string) (string, error) {
@@ -534,9 +542,7 @@ func (client *Client) get(ctx context.Context, rawQuery string, session string) 
 		return "", errors.New("cannot create camera request")
 	}
 	request.Header.Set("User-Agent", "LUMIX Sync")
-	if session != "" {
-		request.Header.Set("X-SESSION_ID", session)
-	}
+	setCameraSessionHeader(request, session)
 	DefaultLogHub().Debug("cam.cgi", "发起相机控制请求", map[string]string{
 		"url":          redactURL(endpoint.String()),
 		"query":        redactSensitiveParams(rawQuery),
@@ -582,4 +588,13 @@ func (client *Client) get(ctx context.Context, rawQuery string, session string) 
 		"body":  SanitizeBody(string(body), 400),
 	})
 	return string(body), nil
+}
+
+// setCameraSessionHeader preserves the camera's expected header spelling.
+// net/http canonicalizes Header.Set("X-SESSION_ID", ...) to "X-Session_id";
+// the camera firmware is not consistently case-insensitive about this header.
+func setCameraSessionHeader(request *http.Request, session string) {
+	if session != "" {
+		request.Header["X-SESSION_ID"] = []string{session}
+	}
 }

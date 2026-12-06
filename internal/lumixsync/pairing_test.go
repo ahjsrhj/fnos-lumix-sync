@@ -129,6 +129,20 @@ func TestLegacyPairingAndFourFieldResponse(t *testing.T) {
 	}
 }
 
+func TestGetStateDistinguishesCameraBusy(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		fmt.Fprint(response, "<camrply><result>err_busy</result></camrply>")
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetState(context.Background(), "session"); !errors.Is(err, ErrCameraBusy) {
+		t.Fatalf("expected ErrCameraBusy, got %v", err)
+	}
+}
+
 func TestPairingBusyRetryErrorsAndCancel(t *testing.T) {
 	const id = "4D454930-0100-1000-8001-ABCDEF012345"
 	keyAttempts := 0

@@ -312,6 +312,8 @@ func (runtime *Runtime) runPairing(ctx context.Context, run uint64) {
 				"hasSession":  fmt.Sprintf("%t", result.Session != ""),
 				"sessionSize": strconv.Itoa(len(result.Session)),
 			})
+			// LUMIX Sync's B5/a.F() only accepts a real state reply; err_busy
+			// retries and then returns null, so busy must not complete pairing.
 			if _, err := client.GetState(ctx, result.Session); err != nil {
 				runtime.logs.Error("pairing", "读取相机会话状态失败", map[string]string{"error": lumixsync.DescribeError(err)})
 				fail("相机会话状态读取失败。")
@@ -386,10 +388,16 @@ func (runtime *Runtime) runPairing(ctx context.Context, run uint64) {
 
 // monitorConnection mirrors LUMIX Sync's CameraWatchLoop (service/c.v()),
 // periodically polling read-only mode=getstate to keep the camera Wi-Fi session alive and detect disconnects.
+//
+// LUMIX Sync pauses this loop for the whole duration of a transfer: service/c.g()
+// raises the transfer flag, service/c.v() skips every status poll while it is set,
+// and the transfer's own progress callback issues getstate once per second instead.
+// Polling here during a transfer would put two concurrent request streams on the
+// camera, which is exactly what the official client avoids.
 func (runtime *Runtime) monitorConnection(ctx context.Context, run uint64, client *lumixsync.Client, session string) {
 	interval := runtime.monitorInterval
 	if interval <= 0 {
-		interval = 3 * time.Second
+		interval = time.Second
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -406,9 +414,17 @@ func (runtime *Runtime) monitorConnection(ctx context.Context, run uint64, clien
 		}
 		runtime.mu.RLock()
 		stale := runtime.pairRun != run
+		transferring := runtime.task.State == "running"
 		runtime.mu.RUnlock()
 		if stale {
 			return
+		}
+		if transferring {
+			// The transfer progress callback owns the session keepalive while
+			// media bytes are flowing; stay silent so the camera only ever sees
+			// one request stream at a time.
+			failures = 0
+			continue
 		}
 		checkCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		started := time.Now()
@@ -429,6 +445,9 @@ func (runtime *Runtime) monitorConnection(ctx context.Context, run uint64, clien
 			runtime.mu.Unlock()
 			continue
 		}
+		// LUMIX Sync's B5/a.F() treats err_busy as a failed attempt: it sleeps,
+		// retries, and finally returns null, which service/c.v() then reads as a
+		// disconnect. Busy is not a valid session state.
 		failures++
 		runtime.logs.Warn("monitor", "心跳失败", map[string]string{
 			"failure": strconv.Itoa(failures),
