@@ -64,7 +64,7 @@ go test ./...
 
 本地开发：`go run ./cmd/server -listen 127.0.0.1:56680`，健康检查 `/health`，界面 `/`（子页面 `/gallery`、`/connection`、`/activity`、`/settings`、`/logs`）。
 
-前端源码在 `internal/server/web/ui/`，Vue 3.4.38 运行时（含模板编译器）以单文件嵌入二进制，许可证见 `internal/server/web/ui/VUE-LICENSE.txt`。界面不加载任何外部资源。FPK 使用系统统一网关 `/app/lumixsync` 和 `${TRIM_APPDEST}/app.sock`，无固定 TCP 端口；PID、锁、配置和日志放在 `${TRIM_PKGVAR}`。
+前端源码在 `internal/server/web/ui/`，Vue 3.4.38 运行时（含模板编译器）以单文件嵌入二进制，界面不加载任何外部资源。FPK 使用系统统一网关 `/app/lumixsync` 和 `${TRIM_APPDEST}/app.sock`，无固定 TCP 端口；PID、锁、配置和日志放在 `${TRIM_PKGVAR}`。
 
 ## 排障
 
@@ -91,6 +91,10 @@ packaging/fnos/      FPK 打包清单与回调脚本
 references/          逆向参考材料（官方 APK 与分析文档，仅供研究）
 ```
 
-## 说明
+## 许可证
 
-本项目未附带许可证。`references/` 下的官方 APK 与反编译分析文档仅用于协议研究。
+本项目以 [MIT 许可证](LICENSE) 发布。
+
+第三方组件保留各自许可证：内嵌的 Vue 运行时见 `internal/server/web/ui/VUE-LICENSE.txt`。
+
+`references/` 下的官方 APK 与反编译分析文档仅用于协议研究，不属于本项目代码。
