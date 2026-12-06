@@ -97,6 +97,87 @@ func TestSyncIsIdempotentAndPersistsState(t *testing.T) {
 	}
 }
 
+func TestSyncPreservesCameraModificationTime(t *testing.T) {
+	items := []MediaItem{{
+		ImageID:          "one",
+		OriginalFileName: "one.jpg",
+		Size:             3,
+		DateWithMS:       "2026-06-19T16:48:51+127:127",
+	}}
+	engine, _, root, _ := newEngineFixture(t, items, map[string][]byte{"one": []byte("abc")})
+	if _, err := engine.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(root, "photos", "one.jpg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := time.Date(2026, 6, 19, 16, 48, 51, 0, time.Local)
+	if info.ModTime().Unix() != want.Unix() {
+		t.Fatalf("modified time = %v, want %v", info.ModTime(), want)
+	}
+}
+
+func TestSyncRepairsRecordedModificationTimeWithoutDownloadingAgain(t *testing.T) {
+	items := []MediaItem{{
+		ImageID:          "one",
+		OriginalFileName: "one.jpg",
+		Size:             3,
+		DateWithMS:       "2026-06-19T16:48:51",
+	}}
+	engine, _, root, source := newEngineFixture(t, items, map[string][]byte{"one": []byte("abc")})
+	engine.config.Mode = ModeIncremental
+	if _, err := engine.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "photos", "one.jpg")
+	wrongTime := time.Date(2026, 12, 6, 12, 0, 0, 0, time.Local)
+	if err := os.Chtimes(path, wrongTime, wrongTime); err != nil {
+		t.Fatal(err)
+	}
+	progress, err := engine.Sync(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if progress.Discovered != 0 || source.calls["one"] != 1 {
+		t.Fatalf("expected no-op incremental sync, got %+v calls=%v", progress, source.calls)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := time.Date(2026, 6, 19, 16, 48, 51, 0, time.Local)
+	if info.ModTime().Unix() != want.Unix() {
+		t.Fatalf("modified time = %v, want %v", info.ModTime(), want)
+	}
+}
+
+func TestParseMediaModifiedAt(t *testing.T) {
+	local := func(year int, month time.Month, day, hour, minute, second, nanosecond int) time.Time {
+		return time.Date(year, month, day, hour, minute, second, nanosecond, time.Local)
+	}
+	cases := []struct {
+		raw  string
+		want time.Time
+	}{
+		{"2026-11-16 05:46:16.123", local(2026, 11, 16, 5, 46, 16, 123000000)},
+		{"2026-06-19T16:48:51", local(2026, 6, 19, 16, 48, 51, 0)},
+		{"2026-06-19T16:48:51+127:127", local(2026, 6, 19, 16, 48, 51, 0)},
+		{"2026-06-19 16:48:51.987+127:127", local(2026, 6, 19, 16, 48, 51, 987000000)},
+	}
+	for _, tc := range cases {
+		got, ok := parseMediaModifiedAt(tc.raw)
+		if !ok || !got.Equal(tc.want) {
+			t.Fatalf("parse %q = %v, %v; want %v", tc.raw, got, ok, tc.want)
+		}
+	}
+	for _, raw := range []string{"", "not-a-date", "2026-13-40T25:61:61"} {
+		if got, ok := parseMediaModifiedAt(raw); ok {
+			t.Fatalf("parse %q unexpectedly succeeded: %v", raw, got)
+		}
+	}
+}
+
 func TestSyncUsesConflictNameAndNeverOverwrites(t *testing.T) {
 	items := []MediaItem{{ImageID: "one", OriginalFileName: "same.jpg", Size: 3}, {ImageID: "two", OriginalFileName: "same.jpg", Size: 3}}
 	engine, _, root, _ := newEngineFixture(t, items, map[string][]byte{"one": []byte("one"), "two": []byte("two")})

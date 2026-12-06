@@ -151,6 +151,7 @@ func (e *Engine) Sync(ctx context.Context) (Progress, error) {
 	if err := validateTargetDir(e.config.TargetDir); err != nil {
 		return Progress{}, err
 	}
+	e.restoreRecordedModTimes()
 	local, err := buildLocalSnapshot(e.config.TargetDir, e.config.CameraID, e.store)
 	if err != nil {
 		return Progress{}, fmt.Errorf("inspect local directory: %w", err)
@@ -457,9 +458,11 @@ func (e *Engine) syncItem(ctx context.Context, item MediaItem, local *localSnaps
 	now := time.Now().UTC()
 	record, exists := e.store.Get(key)
 	if exists && record.Status == StatusCompleted && isWithin(e.config.TargetDir, record.TargetPath) && fileMatches(record.TargetPath, item.Size) {
+		e.restoreModTime(record.TargetPath, item.DateWithMS)
 		return syncSkipped, nil
 	}
 	if existingPath, ok := local.claimDiskFile(key, item); ok {
+		e.restoreModTime(existingPath, item.DateWithMS)
 		if !exists {
 			record = ItemRecord{Key: key, CameraID: e.config.CameraID, DiscoveredAt: now}
 		}
@@ -501,6 +504,7 @@ func (e *Engine) syncItem(ctx context.Context, item MediaItem, local *localSnaps
 		e.releasePath(record.TargetPath)
 		return syncFailed, &ItemFailure{FileName: item.OriginalFileName, Cause: err}
 	}
+	modifiedAt, _ := parseMediaModifiedAt(item.DateWithMS)
 
 	for attempt := 1; attempt <= e.config.MaxAttempts; attempt++ {
 		record.Attempts++
@@ -513,7 +517,7 @@ func (e *Engine) syncItem(ctx context.Context, item MediaItem, local *localSnaps
 			if stream == nil {
 				err = errors.New("empty media stream")
 			} else {
-				err = writeAtomicallyWithProgress(ctx, record.TargetPath, stream, item.Size, func(transferred, speed int64) {
+				err = writeAtomicallyWithModTime(ctx, record.TargetPath, stream, item.Size, modifiedAt, func(transferred, speed int64) {
 					onUpdate(FileStateRunning, attempt, transferred, speed)
 				})
 			}
@@ -551,6 +555,81 @@ func (e *Engine) syncItem(ctx context.Context, item MediaItem, local *localSnaps
 	}
 	e.releasePath(record.TargetPath)
 	return syncCompleted, nil
+}
+
+// restoreRecordedModTimes repairs files downloaded by older versions that did
+// not preserve the camera's capture time. It only touches completed records
+// whose file still matches the recorded size.
+func (e *Engine) restoreRecordedModTimes() {
+	for _, record := range e.store.List() {
+		if record.CameraID != e.config.CameraID || record.Status != StatusCompleted {
+			continue
+		}
+		if record.TargetPath == "" || !isWithin(e.config.TargetDir, record.TargetPath) || !fileMatches(record.TargetPath, record.Size) {
+			continue
+		}
+		e.restoreModTime(record.TargetPath, record.DateWithMS)
+	}
+}
+
+func (e *Engine) restoreModTime(path, raw string) {
+	modifiedAt, ok := parseMediaModifiedAt(raw)
+	if !ok {
+		return
+	}
+	_ = setFileModTime(path, modifiedAt)
+}
+
+// parseMediaModifiedAt accepts RFC3339 timestamps as well as the local
+// wall-clock timestamps emitted by LUMIX cameras. Some models append an invalid
+// offset such as "+127:127"; in that case the local date and time are still
+// valid and match what USB copy reports.
+func parseMediaModifiedAt(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return parsed, true
+	}
+	prefix := mediaLocalDateTimePrefix(raw)
+	if prefix == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{"2006-01-02T15:04:05.999999999", "2006-01-02 15:04:05.999999999"} {
+		if parsed, err := time.ParseInLocation(layout, prefix, time.Local); err == nil {
+			return parsed, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func mediaLocalDateTimePrefix(raw string) string {
+	if len(raw) < 19 {
+		return ""
+	}
+	prefix := raw[:19]
+	if len(raw) > 19 && raw[19] == '.' {
+		end := 20
+		for end < len(raw) && end < 29 && raw[end] >= '0' && raw[end] <= '9' {
+			end++
+		}
+		if end > 20 {
+			prefix = raw[:end]
+		}
+	}
+	return prefix
+}
+
+func setFileModTime(path string, modifiedAt time.Time) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.ModTime().Equal(modifiedAt) {
+		return nil
+	}
+	return os.Chtimes(path, modifiedAt, modifiedAt)
 }
 
 // retryDelay grows the wait between download attempts exponentially so an overloaded
@@ -680,6 +759,10 @@ func writeAtomically(ctx context.Context, path string, data io.ReadCloser, expec
 }
 
 func writeAtomicallyWithProgress(ctx context.Context, path string, data io.ReadCloser, expected int64, onProgress func(int64, int64)) error {
+	return writeAtomicallyWithModTime(ctx, path, data, expected, time.Time{}, onProgress)
+}
+
+func writeAtomicallyWithModTime(ctx context.Context, path string, data io.ReadCloser, expected int64, modifiedAt time.Time, onProgress func(int64, int64)) error {
 	closed := false
 	defer func() {
 		if !closed {
@@ -735,6 +818,11 @@ func writeAtomicallyWithProgress(ctx context.Context, path string, data io.ReadC
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if !modifiedAt.IsZero() {
+		if err := os.Chtimes(temporaryName, modifiedAt, modifiedAt); err != nil {
+			return fmt.Errorf("set media modification time: %w", err)
+		}
 	}
 	if err := os.Link(temporaryName, path); err != nil {
 		return fmt.Errorf("place media file without overwrite: %w", err)
