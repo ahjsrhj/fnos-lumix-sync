@@ -99,7 +99,7 @@ const App = {
       <button
         class="side-cta"
         :class="{'is-running': task.state === 'running'}"
-        @click="task.state === 'running' ? cancelTask() : startTask()"
+        @click="task.state === 'running' ? cancelTask() : onStartTask()"
       >
         <UiIcon :name="task.state === 'running' ? 'refresh' : 'play'"/>
         <span>{{ task.state === 'running' ? '同步中 · 点击取消' : '立即同步' }}</span>
@@ -153,7 +153,7 @@ const App = {
             class="btn btn-primary btn-sm"
             :class="{'is-busy': task.state === 'running'}"
             :disabled="task.state === 'running'"
-            @click="startTask()"
+            @click="onStartTask()"
           >
             <UiIcon :name="task.state === 'running' ? 'refresh' : 'play'"/>
             <span>{{ task.state === 'running' ? '同步中' : '立即同步' }}</span>
@@ -164,7 +164,7 @@ const App = {
       <main class="stage">
         <Transition name="view" mode="out-in">
           <BoardView v-if="ui.view === 'board'" key="board" :config="config" :fs-context="fsContext" :host="host" :pairing="pairing" :task="task"
-            @start-task="startTask" @cancel-task="cancelTask" @open="switchView('connection')" @view="switchView" @edit="openSettings" @open-folder="openTargetFolder"/>
+            @start-task="onStartTask" @cancel-task="cancelTask" @open="switchView('connection')" @view="switchView" @edit="openSettings" @open-folder="openTargetFolder"/>
           <GalleryView v-else-if="ui.view === 'gallery'" key="gallery" :pairing="pairing" :config="config" :task="task"
             :load-gallery="loadGallery" :thumb-url="thumbUrl" :delete-photos="deleteGalleryPhotos"
             @start-task="onGallerySync" @open-connection="switchView('connection')" @edit-settings="openSettings"/>
@@ -172,7 +172,7 @@ const App = {
             @pair="pairingAction('start')" @cancel="pairingAction('cancel')" @disconnect="onDisconnect" @edit="openSettings" @logs="switchView('logs')"/>
           <LogsView v-else-if="ui.view === 'logs'" key="logs" :load-logs="loadLogs" :stream-url="logStreamUrl"
             :clear-logs="clearLogs" :run-connection-test="runConnectionTest"/>
-          <ActivityView v-else key="activity" :task="task" :config="config" :host="host" @cancel="cancelTask" @open-folder="openTargetFolder" @start="startTask()"/>
+          <ActivityView v-else key="activity" :task="task" :config="config" :host="host" @cancel="cancelTask" @open-folder="openTargetFolder" @start="onStartTask()"/>
         </Transition>
       </main>
     </div>
@@ -260,7 +260,29 @@ const App = {
         setHostExitTips(null, fsContext.appName || 'lumixsync')
       }
     })
+    // Sync needs a live camera session. When the camera is not paired (for
+    // example right after a finished sync released it), start pairing instead
+    // and leave the user on the connection page to confirm on the camera.
+    const ensurePairedThen = async () => {
+      if (pairing.paired && pairing.connected) return true
+      if (pairingActive.value) {
+        pushView('connection')
+        pushToast('正在等待相机确认配对，请在相机屏幕上确认。', 'info')
+        return false
+      }
+      const result = await pairingAction('start')
+      pushView('connection')
+      pushToast(result && result.ok ? '请在相机屏幕上确认连接，确认后即可同步。' : (error.message || '启动配对失败，请稍后重试。'), result && result.ok ? 'info' : 'alert')
+      return false
+    }
+    const onStartTask = async () => {
+      if (task.state === 'running') return
+      if (!await ensurePairedThen()) return
+      await startTask()
+    }
     const onGallerySync = async (options) => {
+      if (task.state === 'running') return
+      if (!await ensurePairedThen()) return
       await startTask(options)
       if (!error.message) pushView('activity')
     }
@@ -338,7 +360,7 @@ const App = {
       ui, config, fsContext, host, appBasePath, pairing, task, health, error, formatTime, formatClock, navItems, viewTitles, viewHints,
       scrolled, pairingActive, pairingLabel, manualRefresh, dismissToast,
       refresh, saveConfig, loadFsContext, listFsDir, createFsDir, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, deleteGalleryPhotos, loadLogs, logStreamUrl, clearLogs, runConnectionTest, onGallerySync, openTargetFolder,
-      onDisconnect,
+      onDisconnect, onStartTask,
       switchView: pushView,
       openSettings: openSettings,
       closeSettings: closeSettings,

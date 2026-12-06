@@ -23,8 +23,18 @@ func taskFixture(t *testing.T) *Runtime {
 		t.Fatal(err)
 	}
 	runtime.config.TargetDirectory = t.TempDir()
-	runtime.camera = &cameraSession{device: lumixsync.Device{Address: "192.168.1.2", UDN: "camera-id"}, token: "secret-token"}
+	restoreCameraSession(t, runtime)
 	return runtime
+}
+
+// restoreCameraSession re-pairs the fixture camera. A finished sync releases the
+// session, so any test that starts a second task has to pair again first.
+func restoreCameraSession(t *testing.T, runtime *Runtime) {
+	t.Helper()
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	runtime.camera = &cameraSession{device: lumixsync.Device{Address: "192.168.1.2", UDN: "camera-id"}, token: "secret-token"}
+	runtime.pairing = PairingStatus{State: "paired", Paired: true, Connected: true}
 }
 
 func waitTask(t *testing.T, runtime *Runtime) TaskStatus {
@@ -57,12 +67,65 @@ func TestTaskLifecycleAndRedaction(t *testing.T) {
 	runtime.runTask = func(context.Context, Config, cameraSession, string, func(syncengine.Progress)) (syncengine.Progress, error) {
 		return syncengine.Progress{}, errors.New("secret-token http://private/path")
 	}
+	restoreCameraSession(t, runtime)
 	if err := runtime.StartTask(); err != nil {
 		t.Fatal(err)
 	}
 	status = waitTask(t, runtime)
 	if status.State != "failed" || strings.Contains(status.LastError, "secret") || strings.Contains(status.LastError, "http") {
 		t.Fatalf("unsafe task error: %+v", status)
+	}
+}
+
+func TestFinishedSyncReleasesCameraSession(t *testing.T) {
+	runtime := taskFixture(t)
+	monitorStopped := make(chan struct{})
+	runtime.monitorCancel = func() { close(monitorStopped) }
+	runtime.runTask = func(ctx context.Context, config Config, camera cameraSession, statePath string, update func(syncengine.Progress)) (syncengine.Progress, error) {
+		return syncengine.Progress{Discovered: 1, Completed: 1}, nil
+	}
+	if err := runtime.StartTask(); err != nil {
+		t.Fatal(err)
+	}
+	status := waitTask(t, runtime)
+	if status.State != "completed" {
+		t.Fatalf("unexpected task state: %+v", status)
+	}
+	pairing := runtime.PairingStatus()
+	if pairing.Paired || pairing.Connected || pairing.State != "idle" {
+		t.Fatalf("camera session was not released after the sync finished: %+v", pairing)
+	}
+	runtime.mu.RLock()
+	camera := runtime.camera
+	runtime.mu.RUnlock()
+	if camera != nil {
+		t.Fatal("camera session survived the finished sync")
+	}
+	select {
+	case <-monitorStopped:
+	case <-time.After(time.Second):
+		t.Fatal("keep-alive monitor was not stopped")
+	}
+	if err := runtime.StartTask(); err == nil {
+		t.Fatal("a new sync started without re-pairing the camera")
+	}
+}
+
+func TestCancelledSyncAlsoReleasesCameraSession(t *testing.T) {
+	runtime := taskFixture(t)
+	runtime.runTask = func(ctx context.Context, config Config, camera cameraSession, statePath string, update func(syncengine.Progress)) (syncengine.Progress, error) {
+		<-ctx.Done()
+		return syncengine.Progress{}, ctx.Err()
+	}
+	if err := runtime.StartTask(); err != nil {
+		t.Fatal(err)
+	}
+	if !runtime.CancelTask() {
+		t.Fatal("cancel was rejected")
+	}
+	waitTask(t, runtime)
+	if pairing := runtime.PairingStatus(); pairing.Paired || pairing.Connected {
+		t.Fatalf("camera session was kept after a cancelled sync: %+v", pairing)
 	}
 }
 

@@ -107,6 +107,23 @@ func (runtime *Runtime) DisconnectCamera() error {
 		return errors.New("no camera connection to disconnect")
 	}
 	runtime.logs.Info("pairing", "用户断开相机连接", map[string]string{"run": strconv.FormatUint(runtime.pairRun, 10)})
+	active := runtime.releaseCameraLocked("已断开与相机的连接，可随时重新配对。")
+	runtime.mu.Unlock()
+
+	if active != nil {
+		go func(p *lumixsync.Pairing) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = p.Cancel(ctx)
+		}(active)
+	}
+	return nil
+}
+
+// releaseCameraLocked drops the session and stops pairing/monitor work. The caller
+// must hold runtime.mu and must not be running a sync task: the camera session is
+// shared with the transfer path.
+func (runtime *Runtime) releaseCameraLocked(message string) *lumixsync.Pairing {
 	active := runtime.activePairing
 	runtime.activePairing = nil
 	runtime.camera = nil
@@ -119,17 +136,8 @@ func (runtime *Runtime) DisconnectCamera() error {
 		runtime.monitorCancel = nil
 	}
 	runtime.pairRun++
-	runtime.pairing = PairingStatus{State: "idle", Message: "已断开与相机的连接，可随时重新配对。"}
-	runtime.mu.Unlock()
-
-	if active != nil {
-		go func(p *lumixsync.Pairing) {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_ = p.Cancel(ctx)
-		}(active)
-	}
-	return nil
+	runtime.pairing = PairingStatus{State: "idle", Message: message}
+	return active
 }
 
 func (runtime *Runtime) updatePairing(run uint64, status PairingStatus, done bool) {

@@ -181,6 +181,13 @@ func (runtime *Runtime) executeTask(ctx context.Context, config Config, camera c
 	default:
 		runtime.task.State = "completed"
 	}
+	// The camera session is only needed while bytes are moving. Releasing it here
+	// stops the keep-alive monitor so the camera's Wi-Fi session can time out
+	// instead of being held open after the transfer is done.
+	if runtime.camera != nil || runtime.pairing.Paired || runtime.pairing.Connected {
+		runtime.logs.Info("sync", "同步结束，已释放相机会话", map[string]string{"state": runtime.task.State})
+		_ = runtime.releaseCameraLocked("同步已结束，相机会话已释放，下次同步时会重新配对。")
+	}
 }
 
 func friendlyTaskError(err error) string {
