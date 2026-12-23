@@ -396,6 +396,49 @@ func (client *Client) GetState(ctx context.Context, session string) (string, err
 	return client.getState(ctx, session)
 }
 
+type cameraState struct {
+	Result     string
+	CameraMode string
+}
+
+func parseCameraState(body string) (cameraState, error) {
+	decoder := xml.NewDecoder(strings.NewReader(body))
+	var state cameraState
+	foundResult := false
+	for {
+		token, err := decoder.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return cameraState{}, errors.New("invalid camera state response")
+		}
+		start, ok := token.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(start.Name.Local) {
+		case "result":
+			var value string
+			if err := decoder.DecodeElement(&value, &start); err != nil {
+				return cameraState{}, errors.New("invalid camera state response")
+			}
+			state.Result = strings.TrimSpace(value)
+			foundResult = true
+		case "cammode":
+			var value string
+			if err := decoder.DecodeElement(&value, &start); err != nil {
+				return cameraState{}, errors.New("invalid camera state response")
+			}
+			state.CameraMode = strings.TrimSpace(value)
+		}
+	}
+	if !foundResult || state.Result == "" {
+		return cameraState{}, errors.New("invalid camera state response")
+	}
+	return state, nil
+}
+
 // GetStateQuiet performs the same request without per-request cam.cgi trace
 // logs. It is used for keepalives; callers must log failures themselves.
 func (client *Client) GetStateQuiet(ctx context.Context, session string) (string, error) {
@@ -415,29 +458,33 @@ func (client *Client) TryGetStateQuiet(ctx context.Context, session string) (str
 }
 
 func (client *Client) getState(ctx context.Context, session string) (string, error) {
+	_, body, err := client.fetchState(ctx, session, false)
+	return body, err
+}
+
+func (client *Client) fetchState(ctx context.Context, session string, quiet bool) (cameraState, string, error) {
 	if strings.ContainsAny(session, "\r\n") {
-		return "", errors.New("invalid session")
+		return cameraState{}, "", errors.New("invalid session")
+	}
+	if quiet {
+		ctx = withQuietCameraRequest(ctx)
 	}
 	body, err := client.get(ctx, "mode=getstate", session)
 	if err != nil {
-		return "", err
+		return cameraState{}, "", err
 	}
-	var state struct {
-		Result string `xml:"result"`
-	}
-	if xml.Unmarshal([]byte(body), &state) != nil {
-		return "", errors.New("invalid camera state response")
+	state, err := parseCameraState(body)
+	if err != nil {
+		return cameraState{}, body, err
 	}
 	result := strings.TrimSpace(state.Result)
 	switch {
 	case strings.EqualFold(result, "ok"):
-		return body, nil
-	case strings.EqualFold(result, "err_busy"):
-		return body, &CameraResultError{Operation: "state request", Result: result}
+		return state, body, nil
 	case result != "":
-		return body, &CameraResultError{Operation: "state request", Result: result}
+		return state, body, &CameraResultError{Operation: "state request", Result: result}
 	default:
-		return "", errors.New("camera rejected state request")
+		return state, "", errors.New("camera rejected state request")
 	}
 }
 
@@ -529,8 +576,15 @@ type ContentInfo struct {
 
 // GetContentInfo calls GET /cam.cgi?mode=get_content_info (matching LUMIX Sync B5/a.z()).
 func (client *Client) GetContentInfo(ctx context.Context, session, objectID string) (ContentInfo, error) {
+	return client.getContentInfo(ctx, session, objectID, false)
+}
+
+func (client *Client) getContentInfo(ctx context.Context, session, objectID string, quiet bool) (ContentInfo, error) {
 	if strings.ContainsAny(session, "\r\n") {
 		return ContentInfo{}, errors.New("invalid session")
+	}
+	if quiet {
+		ctx = withQuietCameraRequest(ctx)
 	}
 	rawQuery := "mode=get_content_info"
 	if objectID != "" && objectID != "0" {
@@ -581,64 +635,268 @@ func (client *Client) GetContentInfo(ctx context.Context, session, objectID stri
 	return ContentInfo{Total: total, CurrentPosition: pos, Busy: false}, nil
 }
 
-// EnsurePlaybackReady mirrors LUMIX Sync A5/a.l():
-// 1) mode=camcmd&value=playmode, 2) getstate retry/stabilization,
-// 3) poll mode=get_content_info until media DB is ready.
+const playbackReadyTimeout = 90 * time.Second
+
+// EnsurePlaybackReady mirrors LUMIX Sync A5/a.l() and strengthens its mode
+// transition handling for cameras that acknowledge playmode while still
+// reporting cammode=rec:
+//  1. mode=camcmd&value=playmode with the official retry budget,
+//  2. verify getstate reaches cammode=play (or omits cammode), reissuing
+//     playmode if the camera remains in rec/pict,
+//  3. poll mode=get_content_info until the media database is ready.
 func (client *Client) EnsurePlaybackReady(ctx context.Context, session string) error {
-	if err := client.enterPlayback(ctx, session); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// A5/a.l() calls B5/a.F(null, 3, 10) immediately after playmode. The camera
-	// can still be transitioning from rec mode, so issuing get_content_info
-	// without this state handshake can produce err_critical.
-	if err := client.WaitForState(ctx, session); err != nil {
-		return err
+	readyCtx, cancel := context.WithTimeout(ctx, playbackReadyTimeout)
+	defer cancel()
+
+	if err := client.enterPlayback(readyCtx, session); err != nil {
+		return playbackPhaseError(ctx, readyCtx, err, "camera did not enter playback mode in time")
 	}
+	if err := client.waitForPlaybackMode(readyCtx, session); err != nil {
+		return playbackPhaseError(ctx, readyCtx, err, "camera did not enter playback mode in time")
+	}
+	if err := client.waitForContentDatabase(readyCtx, session); err != nil {
+		return playbackPhaseError(ctx, readyCtx, err, "camera media database did not become ready in time")
+	}
+	return nil
+}
+
+func playbackPhaseError(parent, ready context.Context, err error, timeoutMessage string) error {
+	if parent.Err() != nil {
+		return parent.Err()
+	}
+	if errors.Is(ready.Err(), context.DeadlineExceeded) {
+		return errors.New(timeoutMessage)
+	}
+	return err
+}
+
+func (client *Client) waitForPlaybackMode(ctx context.Context, session string) error {
 	delay := client.retryDelay
 	if delay <= 0 {
 		delay = time.Second
 	}
-	// Poll get_content_info until total_content_number is populated (matches A5/a.java:1002-1020).
-	const maxInfoAttempts = 15
+	const reassertEvery = 5
+	started := time.Now()
+	checks := 0
+	recChecks := 0
 	criticalAttempts := 0
-	for attempt := 0; attempt < maxInfoAttempts; attempt++ {
-		info, err := client.GetContentInfo(ctx, session, "")
-		if err != nil {
-			if errors.Is(err, ErrUnsupported) {
-				return nil
-			}
-			// A short err_critical window can still occur while the media
-			// service finishes the rec -> play transition. Retry briefly, but
-			// preserve and return the real camera result after that.
-			if strings.EqualFold(CameraResult(err), "err_critical") && criticalAttempts+1 < 3 && attempt+1 < maxInfoAttempts {
-				criticalAttempts++
-				if waitErr := waitRetry(ctx, delay); waitErr != nil {
-					return waitErr
-				}
-				continue
-			}
-			if isTransientCameraTransportError(err) && attempt+1 < maxInfoAttempts {
-				if waitErr := waitRetry(ctx, delay); waitErr != nil {
-					return waitErr
-				}
-				continue
-			}
+	lastMode := ""
+	for {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !info.Busy {
-			return nil
-		}
-		if attempt+1 < maxInfoAttempts {
+		state, _, err := client.fetchState(ctx, session, checks > 0)
+		checks++
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if strings.EqualFold(CameraResult(err), "err_critical") {
+				criticalAttempts++
+				if criticalAttempts >= 3 {
+					return err
+				}
+			}
+			if !isRetryablePlaybackStateError(err) {
+				return err
+			}
 			if waitErr := waitRetry(ctx, delay); waitErr != nil {
 				return waitErr
 			}
+			continue
+		}
+		criticalAttempts = 0
+		mode := strings.ToLower(strings.TrimSpace(state.CameraMode))
+		if mode != lastMode {
+			fields := map[string]string{
+				"attempt": strconv.Itoa(checks),
+				"elapsed": time.Since(started).Round(time.Millisecond).String(),
+			}
+			if mode == "" {
+				fields["cammode"] = "unknown"
+			} else {
+				fields["cammode"] = SanitizeLogValue(mode)
+			}
+			if mode == "" {
+				DefaultLogHub().Info("cam.cgi", "相机状态响应未包含 cammode，按回放模式继续", fields)
+			} else if cameraModeReadyForPlayback(mode) {
+				DefaultLogHub().Info("cam.cgi", "相机已处于回放模式", fields)
+			} else {
+				DefaultLogHub().Info("cam.cgi", "相机尚未进入回放模式", fields)
+			}
+			lastMode = mode
+		}
+		if cameraModeReadyForPlayback(mode) {
+			return nil
+		}
+		recChecks++
+		if recChecks >= reassertEvery {
+			recChecks = 0
+			DefaultLogHub().Info("cam.cgi", "相机仍停留在非回放模式，重新发送 playmode", map[string]string{
+				"cammode": SanitizeLogValue(mode),
+				"attempt": strconv.Itoa(checks),
+				"elapsed": time.Since(started).Round(time.Millisecond).String(),
+			})
+			if err := client.enterPlayback(ctx, session); err != nil {
+				return err
+			}
+		}
+		if waitErr := waitRetry(ctx, delay); waitErr != nil {
+			return waitErr
 		}
 	}
-	return errors.New("camera media database did not become ready in time")
+}
+
+func (client *Client) waitForContentDatabase(ctx context.Context, session string) error {
+	delay := client.retryDelay
+	if delay <= 0 {
+		delay = time.Second
+	}
+	started := time.Now()
+	attempts := 0
+	busyPolls := 0
+	criticalAttempts := 0
+	lastMode := ""
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		info, err := client.getContentInfo(ctx, session, "", attempts > 0)
+		attempts++
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if errors.Is(err, ErrUnsupported) {
+				DefaultLogHub().Info("cam.cgi", "相机不支持 get_content_info，跳过媒体库等待", nil)
+				return nil
+			}
+			result := CameraResult(err)
+			if strings.EqualFold(result, "err_critical") && criticalAttempts < 2 {
+				criticalAttempts++
+				DefaultLogHub().Warn("cam.cgi", "相机仍在切换回放模式", map[string]string{
+					"result":  result,
+					"attempt": strconv.Itoa(attempts),
+					"elapsed": time.Since(started).Round(time.Millisecond).String(),
+				})
+				if waitErr := waitRetry(ctx, delay); waitErr != nil {
+					return waitErr
+				}
+				continue
+			}
+			if isTransientCameraTransportError(err) {
+				if attempts == 1 || attempts%10 == 0 {
+					DefaultLogHub().Warn("cam.cgi", "等待相机媒体库时请求暂时失败", map[string]string{
+						"attempt": strconv.Itoa(attempts),
+						"elapsed": time.Since(started).Round(time.Millisecond).String(),
+						"error":   DescribeError(err),
+					})
+				}
+				if waitErr := waitRetry(ctx, delay); waitErr != nil {
+					return waitErr
+				}
+				continue
+			}
+			fields := map[string]string{
+				"attempt": strconv.Itoa(attempts),
+				"elapsed": time.Since(started).Round(time.Millisecond).String(),
+				"error":   DescribeError(err),
+			}
+			if result != "" {
+				fields["result"] = result
+			}
+			DefaultLogHub().Error("cam.cgi", "读取相机媒体库失败", fields)
+			return err
+		}
+		if !info.Busy {
+			criticalAttempts = 0
+			if attempts > 1 {
+				DefaultLogHub().Info("cam.cgi", "相机媒体库已就绪", map[string]string{
+					"attempts":  strconv.Itoa(attempts),
+					"busyPolls": strconv.Itoa(busyPolls),
+					"elapsed":   time.Since(started).Round(time.Millisecond).String(),
+					"cammode":   SanitizeLogValue(lastMode),
+				})
+			}
+			return nil
+		}
+		criticalAttempts = 0
+		busyPolls++
+		if busyPolls == 1 {
+			DefaultLogHub().Info("cam.cgi", "相机媒体库尚未就绪，继续等待", map[string]string{
+				"attempt": strconv.Itoa(attempts),
+				"elapsed": time.Since(started).Round(time.Millisecond).String(),
+			})
+		} else if busyPolls%10 == 0 {
+			DefaultLogHub().Info("cam.cgi", "仍在等待相机媒体库就绪", map[string]string{
+				"attempts":  strconv.Itoa(attempts),
+				"busyPolls": strconv.Itoa(busyPolls),
+				"elapsed":   time.Since(started).Round(time.Millisecond).String(),
+			})
+		}
+		if busyPolls%5 == 0 {
+			state, _, stateErr := client.fetchState(ctx, session, true)
+			if stateErr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if !isRetryablePlaybackStateError(stateErr) {
+					return stateErr
+				}
+			} else {
+				mode := strings.ToLower(strings.TrimSpace(state.CameraMode))
+				if mode != lastMode {
+					fields := map[string]string{
+						"attempts": strconv.Itoa(attempts),
+						"elapsed":  time.Since(started).Round(time.Millisecond).String(),
+					}
+					if mode == "" {
+						fields["cammode"] = "unknown"
+					} else {
+						fields["cammode"] = SanitizeLogValue(mode)
+					}
+					if lastMode != "" && cameraModeReadyForPlayback(mode) {
+						DefaultLogHub().Info("cam.cgi", "相机已恢复回放模式", fields)
+					} else if !cameraModeReadyForPlayback(mode) {
+						DefaultLogHub().Info("cam.cgi", "等待媒体库期间检测到相机不在回放模式", fields)
+					}
+					lastMode = mode
+				}
+				if !cameraModeReadyForPlayback(mode) {
+					DefaultLogHub().Info("cam.cgi", "重新发送 playmode 以恢复回放模式", map[string]string{
+						"cammode": SanitizeLogValue(mode),
+						"attempt": strconv.Itoa(attempts),
+						"elapsed": time.Since(started).Round(time.Millisecond).String(),
+					})
+					if err := client.enterPlayback(ctx, session); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if waitErr := waitRetry(ctx, delay); waitErr != nil {
+			return waitErr
+		}
+	}
+}
+
+func cameraModeReadyForPlayback(mode string) bool {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	return mode == "" || mode == "play"
+}
+
+func isRetryablePlaybackStateError(err error) bool {
+	return errors.Is(err, ErrCameraBusy) ||
+		strings.EqualFold(CameraResult(err), "err_critical") ||
+		isTransientCameraTransportError(err)
 }
 
 // WaitForState mirrors LUMIX Sync B5/a.F(): retry transient state replies so a
-// just-paired or just-switched camera has time to finish its mode transition.
+// just-paired camera has time to finish its session handshake. Pairing does not
+// require cammode=play; EnsurePlaybackReady performs that stricter check.
 func (client *Client) WaitForState(ctx context.Context, session string) error {
 	const maxAttempts = 3
 	delay := client.retryDelay
@@ -647,16 +905,14 @@ func (client *Client) WaitForState(ctx context.Context, session string) error {
 	}
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if _, err := client.GetState(ctx, session); err == nil {
+		if _, _, err := client.fetchState(ctx, session, false); err == nil {
 			return nil
 		} else {
 			lastErr = err
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			transitioning := errors.Is(err, ErrCameraBusy) ||
-				strings.EqualFold(CameraResult(err), "err_critical") ||
-				isTransientCameraTransportError(err)
+			transitioning := isRetryablePlaybackStateError(err)
 			if !transitioning || attempt+1 >= maxAttempts {
 				return err
 			}

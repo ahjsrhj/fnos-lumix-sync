@@ -74,6 +74,7 @@ func (config Config) Validate() error {
 
 type TaskStatus struct {
 	State            string                    `json:"state"`
+	Phase            string                    `json:"phase,omitempty"`
 	StartedAt        time.Time                 `json:"startedAt,omitempty"`
 	FinishedAt       time.Time                 `json:"finishedAt,omitempty"`
 	Current          *syncengine.FileProgress  `json:"current,omitempty"`
@@ -137,15 +138,16 @@ func NewRuntime(version, configPath string) (*Runtime, error) {
 		probeAddress: func(ctx context.Context, addr string) (lumixsync.Device, error) {
 			return lumixsync.ProbeAddress(ctx, addr, nil)
 		},
-		pollInterval:    time.Second,
-		monitorInterval: time.Second,
-		monitorStopWait: 2 * time.Second,
-		cameraIO:        lumixsync.NewCameraIO(),
-		runTask:         runCameraTask,
-		thumbClient:     &http.Client{Transport: thumbTransport, Timeout: 20 * time.Second},
-		thumbSem:        make(chan struct{}, 1),
-		nasThumbSem:     make(chan struct{}, 2),
-		fnos:            newFnosOpenAPI(""),
+		pollInterval:     time.Second,
+		monitorInterval:  time.Second,
+		monitorStopWait:  2 * time.Second,
+		cameraIO:         lumixsync.NewCameraIO(),
+		playbackReadyRun: ^uint64(0),
+		runTask:          runCameraTask,
+		thumbClient:      &http.Client{Transport: thumbTransport, Timeout: 20 * time.Second},
+		thumbSem:         make(chan struct{}, 1),
+		nasThumbSem:      make(chan struct{}, 2),
+		fnos:             newFnosOpenAPI(""),
 	}
 	runtime.logs.Info("system", "运行时初始化", map[string]string{
 		"version":       version,

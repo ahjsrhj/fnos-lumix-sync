@@ -156,7 +156,7 @@ export default {
           <strong class="transfer-speed mono">{{ speedText }}</strong>
         </div>
         <div class="transfer-live is-preparing" v-else-if="running">
-          <span class="transfer-state">正在读取相机图库并准备文件…</span>
+          <span class="transfer-state">{{ task.phase || '正在读取相机图库并准备文件…' }}</span>
         </div>
 
         <div class="hero-actions">

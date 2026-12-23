@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestExplicitEnterPlayback(t *testing.T) {
@@ -25,6 +27,23 @@ func TestExplicitEnterPlayback(t *testing.T) {
 	}
 	if err := client.EnterPlayback(context.Background(), ""); err == nil {
 		t.Fatal("accepted missing session")
+	}
+}
+
+func TestWaitForStateAllowsRecModeDuringPairing(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Query().Get("mode") != "getstate" {
+			t.Errorf("unexpected request: %s", request.URL.RawQuery)
+		}
+		fmt.Fprint(response, "<camrply><result>ok</result><cammode>rec</cammode></camrply>")
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.WaitForState(context.Background(), "session"); err != nil {
+		t.Fatalf("pairing state handshake must not require playback mode: %v", err)
 	}
 }
 
@@ -240,5 +259,222 @@ func TestEnsurePlaybackReadyRetriesTransientTransportErrors(t *testing.T) {
 					atomic.LoadInt32(&transport.failed), atomic.LoadInt32(&serverCalls))
 			}
 		})
+	}
+}
+
+func TestEnsurePlaybackReadyReassertsPlayModeAndWaitsThroughLongBusy(t *testing.T) {
+	var mu sync.Mutex
+	playCalls := 0
+	stateCalls := 0
+	infoCalls := 0
+	cameraMode := "rec"
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch request.URL.Query().Get("mode") {
+		case "camcmd":
+			playCalls++
+			if playCalls >= 2 {
+				cameraMode = "play"
+			}
+			fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+		case "getstate":
+			stateCalls++
+			fmt.Fprintf(response, "<camrply><result>ok</result><state><cammode>%s</cammode></state></camrply>", cameraMode)
+		case "get_content_info":
+			infoCalls++
+			if infoCalls <= 30 {
+				fmt.Fprint(response, "<camrply><result>err_busy</result></camrply>")
+				return
+			}
+			fmt.Fprint(response, "<camrply><result>ok</result><total_content_number>42</total_content_number><current_position>0</current_position></camrply>")
+		default:
+			t.Errorf("unexpected mode: %s", request.URL.RawQuery)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.retryDelay = time.Millisecond
+	if err := client.EnsurePlaybackReady(context.Background(), "session"); err != nil {
+		t.Fatalf("EnsurePlaybackReady failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if playCalls != 2 {
+		t.Fatalf("expected playmode to be reissued while cammode=rec, got %d calls", playCalls)
+	}
+	if stateCalls < 6 {
+		t.Fatalf("expected rec checks followed by play confirmation, got %d getstate calls", stateCalls)
+	}
+	if infoCalls != 31 {
+		t.Fatalf("expected 30 busy polls plus one ready reply, got %d get_content_info calls", infoCalls)
+	}
+}
+
+func TestEnsurePlaybackReadyWaitsPastPreviousFifteenAttemptLimit(t *testing.T) {
+	var infoCalls int32
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		switch request.URL.Query().Get("mode") {
+		case "camcmd":
+			fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+		case "getstate":
+			fmt.Fprint(response, "<camrply><result>ok</result><cammode>play</cammode></camrply>")
+		case "get_content_info":
+			if atomic.AddInt32(&infoCalls, 1) <= 40 {
+				fmt.Fprint(response, "<camrply><result>err_busy</result></camrply>")
+				return
+			}
+			fmt.Fprint(response, "<camrply><result>ok</result><total_content_number>0</total_content_number><current_position>0</current_position></camrply>")
+		default:
+			t.Errorf("unexpected mode: %s", request.URL.RawQuery)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.retryDelay = time.Millisecond
+	if err := client.EnsurePlaybackReady(context.Background(), "session"); err != nil {
+		t.Fatalf("EnsurePlaybackReady failed after long media DB wait: %v", err)
+	}
+	if got := atomic.LoadInt32(&infoCalls); got != 41 {
+		t.Fatalf("expected 40 busy polls plus one ready reply, got %d", got)
+	}
+}
+
+func TestEnsurePlaybackReadyStopsPromptlyWhenContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var infoCalls int32
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		switch request.URL.Query().Get("mode") {
+		case "camcmd":
+			fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+		case "getstate":
+			fmt.Fprint(response, "<camrply><result>ok</result><cammode>play</cammode></camrply>")
+		case "get_content_info":
+			call := atomic.AddInt32(&infoCalls, 1)
+			if call == 4 {
+				cancel()
+			}
+			fmt.Fprint(response, "<camrply><result>err_busy</result></camrply>")
+		default:
+			t.Errorf("unexpected mode: %s", request.URL.RawQuery)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.retryDelay = 20 * time.Millisecond
+	started := time.Now()
+	err = client.EnsurePlaybackReady(ctx, "session")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context cancellation, got %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("cancellation took too long: %s", elapsed)
+	}
+	stoppedAt := atomic.LoadInt32(&infoCalls)
+	if stoppedAt > 5 {
+		t.Fatalf("kept polling after cancellation: %d calls", stoppedAt)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if got := atomic.LoadInt32(&infoCalls); got != stoppedAt {
+		t.Fatalf("polling continued after return: before=%d after=%d", stoppedAt, got)
+	}
+}
+
+func TestEnsurePlaybackReadyHonorsCallerDeadline(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		switch request.URL.Query().Get("mode") {
+		case "camcmd":
+			fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+		case "getstate":
+			fmt.Fprint(response, "<camrply><result>ok</result><cammode>play</cammode></camrply>")
+		case "get_content_info":
+			fmt.Fprint(response, "<camrply><result>err_busy</result></camrply>")
+		default:
+			t.Errorf("unexpected mode: %s", request.URL.RawQuery)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.retryDelay = 5 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Millisecond)
+	defer cancel()
+	err = client.EnsurePlaybackReady(ctx, "session")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected caller deadline, got %v", err)
+	}
+}
+
+type quietRecorderTransport struct {
+	base  http.RoundTripper
+	mu    sync.Mutex
+	quiet []bool
+}
+
+func (transport *quietRecorderTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.URL.Query().Get("mode") == "get_content_info" {
+		transport.mu.Lock()
+		transport.quiet = append(transport.quiet, isQuietCameraRequest(request.Context()))
+		transport.mu.Unlock()
+	}
+	return transport.base.RoundTrip(request)
+}
+
+func TestEnsurePlaybackReadyQuietsRepeatedBusyContentInfoPolls(t *testing.T) {
+	var infoCalls int32
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		switch request.URL.Query().Get("mode") {
+		case "camcmd":
+			fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+		case "getstate":
+			fmt.Fprint(response, "<camrply><result>ok</result><cammode>play</cammode></camrply>")
+		case "get_content_info":
+			if atomic.AddInt32(&infoCalls, 1) <= 3 {
+				fmt.Fprint(response, "<camrply><result>err_busy</result></camrply>")
+				return
+			}
+			fmt.Fprint(response, "<camrply><result>ok</result><total_content_number>0</total_content_number><current_position>0</current_position></camrply>")
+		default:
+			t.Errorf("unexpected mode: %s", request.URL.RawQuery)
+		}
+	}))
+	defer server.Close()
+
+	base := server.Client().Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	transport := &quietRecorderTransport{base: base}
+	client, err := NewClient(server.URL, &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.retryDelay = time.Millisecond
+	if err := client.EnsurePlaybackReady(context.Background(), "session"); err != nil {
+		t.Fatalf("EnsurePlaybackReady failed: %v", err)
+	}
+
+	transport.mu.Lock()
+	defer transport.mu.Unlock()
+	want := []bool{false, true, true, true}
+	if fmt.Sprint(transport.quiet) != fmt.Sprint(want) {
+		t.Fatalf("unexpected quiet flags for content info polls: got %v, want %v", transport.quiet, want)
 	}
 }

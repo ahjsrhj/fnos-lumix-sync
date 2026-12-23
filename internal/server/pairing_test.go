@@ -486,8 +486,13 @@ func TestMonitorAndGalleryOperationsSerializeCameraRequests(t *testing.T) {
 		defer leave()
 		time.Sleep(12 * time.Millisecond)
 		if request.URL.Path == "/cam.cgi" {
-			if request.URL.Query().Get("mode") == "getstate" {
+			mode := request.URL.Query().Get("mode")
+			if mode == "getstate" {
 				atomic.AddInt32(&getStateCalls, 1)
+			}
+			if mode == "get_content_info" {
+				fmt.Fprint(response, "<camrply><result>ok</result><total_content_number>1</total_content_number><current_position>0</current_position></camrply>")
+				return
 			}
 			fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
 			return

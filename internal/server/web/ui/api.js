@@ -16,7 +16,7 @@ export function useLumixApi() {
   })
   const fsContext = reactive({ loaded: false, inFnos: false, openApiAvailable: false, appName: 'lumixsync', isAdmin: false, uid: 0, authorizedPaths: [], target: null })
   const pairing = reactive({ state: 'idle', message: '正在读取相机状态。', paired: false, connected: false, camera: '' })
-  const task = reactive({ state: 'idle', discovered: 0, completed: 0, skipped: 0, failed: 0, current: null, files: [], autoDisconnected: false })
+  const task = reactive({ state: 'idle', phase: '', discovered: 0, completed: 0, skipped: 0, failed: 0, current: null, files: [], autoDisconnected: false })
   const health = reactive({ version: '', online: false })
   const error = reactive({ message: '' })
   let preferredLang = ''

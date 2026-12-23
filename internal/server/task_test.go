@@ -80,6 +80,29 @@ func TestTaskLifecycleAndRedaction(t *testing.T) {
 	}
 }
 
+func TestTaskExposesPlaybackPreparationPhase(t *testing.T) {
+	runtime := taskFixture(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	runtime.runTask = func(ctx context.Context, config Config, camera cameraSession, statePath string, update func(syncengine.Progress)) (syncengine.Progress, error) {
+		close(entered)
+		<-release
+		update(syncengine.Progress{Discovered: 1, Completed: 1})
+		return syncengine.Progress{Discovered: 1, Completed: 1}, nil
+	}
+	if err := runtime.StartTask(); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	if status := runtime.Task(); status.Phase == "" {
+		t.Fatalf("playback preparation phase was not exposed: %+v", status)
+	}
+	close(release)
+	if status := waitTask(t, runtime); status.State != "completed" || status.Phase != "" {
+		t.Fatalf("phase was not cleared after discovery: %+v", status)
+	}
+}
+
 func TestFinishedSyncReleasesCameraSession(t *testing.T) {
 	runtime := taskFixture(t)
 	monitorStopped := make(chan struct{})

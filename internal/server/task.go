@@ -85,7 +85,11 @@ func (runtime *Runtime) StartTaskForUser(reqCtx context.Context, user GatewayUse
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	runtime.cancel = cancel
-	runtime.task = TaskStatus{State: "running", StartedAt: time.Now().UTC()}
+	runtime.task = TaskStatus{
+		State:     "running",
+		Phase:     "正在切换相机到回放模式并等待媒体库就绪…",
+		StartedAt: time.Now().UTC(),
+	}
 	config, camera := runtime.config, *runtime.camera
 	camera.io = runtime.cameraIO
 	camera.syncMode = mode
@@ -113,6 +117,7 @@ func (runtime *Runtime) executeTask(ctx context.Context, config Config, camera c
 	update := func(progress syncengine.Progress) {
 		var event *syncengine.FileProgress
 		runtime.mu.Lock()
+		runtime.task.Phase = ""
 		runtime.task.Discovered, runtime.task.Completed, runtime.task.Skipped, runtime.task.Failed = progress.Discovered, progress.Completed, progress.Skipped, progress.Failed
 		if progress.Current != nil {
 			current := *progress.Current
@@ -164,6 +169,7 @@ func (runtime *Runtime) executeTask(ctx context.Context, config Config, camera c
 	defer runtime.mu.Unlock()
 	runtime.task.Discovered, runtime.task.Completed, runtime.task.Skipped, runtime.task.Failed = progress.Discovered, progress.Completed, progress.Skipped, progress.Failed
 	runtime.task.Current = nil
+	runtime.task.Phase = ""
 	runtime.task.FinishedAt = time.Now().UTC()
 	runtime.task.CancelActive = false
 	if runtime.cancel != nil {
