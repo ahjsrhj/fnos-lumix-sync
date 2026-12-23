@@ -18,19 +18,80 @@ report_error() {
   fi
 }
 
+is_service_pid() {
+  local candidate="$1" arg first_arg="" expect_socket=0 socket_match=0 is_check=0
+  case "$candidate" in ''|*[!0-9]*) return 1;; esac
+  kill -0 "$candidate" 2>/dev/null || return 1
+  [ -r "/proc/$candidate/cmdline" ] || return 1
+  while IFS= read -r -d '' arg; do
+    if [ -z "$first_arg" ]; then
+      first_arg="$arg"
+    fi
+    if [ "$expect_socket" -eq 1 ]; then
+      if [ "$arg" = "$socket" ]; then socket_match=1; fi
+      expect_socket=0
+      continue
+    fi
+    case "$arg" in
+      -socket) expect_socket=1 ;;
+      -socket=*) if [ "${arg#-socket=}" = "$socket" ]; then socket_match=1; fi ;;
+      -check) is_check=1 ;;
+    esac
+  done < "/proc/$candidate/cmdline"
+  [ "$first_arg" = "$binary" ] && [ "$socket_match" -eq 1 ] && [ "$is_check" -eq 0 ]
+}
+
 running() {
   [ -f "$pidfile" ] || return 1
-  pid=$(cat "$pidfile")
-  case "$pid" in ''|*[!0-9]*) return 1;; esac
-  [ "$(readlink -f "/proc/$pid/exe" 2>/dev/null)" = "$(readlink -f "$binary")" ]
+  pid=$(cat "$pidfile" 2>/dev/null) || return 1
+  is_service_pid "$pid"
+}
+
+find_running() {
+  local proc candidate
+  for proc in /proc/[0-9]*; do
+    candidate=${proc#/proc/}
+    if is_service_pid "$candidate"; then
+      pid="$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+write_pidfile() {
+  local value="$1" tmp="$pidfile.$$"
+  if ! (umask 077; printf '%s\n' "$value" > "$tmp"); then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! mv -f "$tmp" "$pidfile"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+recover_running() {
+  if running; then return 0; fi
+  find_running || return 1
+  write_pidfile "$pid" || return 1
+  echo "Recovered missing PID file for running instance (PID $pid): $pidfile" >> "$logfile"
+}
+
+healthy() {
+  "$binary" -socket "$socket" -check >/dev/null 2>&1
 }
 
 case "${1:-}" in
   start)
-    if running; then exit 0; fi
+    if recover_running; then
+      if healthy; then exit 0; fi
+      report_error "检测到已有松下同步进程（PID $pid）但健康检查未通过，请查看日志 $logfile。"
+      exit 1
+    fi
     rm -f "$pidfile"
     if [ -S "$socket" ]; then
-      if "$binary" -socket "$socket" -check >/dev/null 2>&1; then
+      if healthy; then
         report_error "检测到已有松下同步实例占用通信套接字（$socket），请停止旧进程后重试。"
         exit 1
       fi
@@ -45,32 +106,36 @@ case "${1:-}" in
     fi
     "$binary" -socket "$socket" >> "$logfile" 2>&1 9>&- &
     pid=$!
-    echo "$pid" > "$pidfile"
+    if ! write_pidfile "$pid"; then
+      kill "$pid" 2>/dev/null || true
+      report_error "无法写入松下同步进程 PID 文件（$pidfile），请检查应用数据目录权限。"
+      exit 1
+    fi
     for attempt in 1 2 3 4 5; do
-      if ! running; then
+      if ! kill -0 "$pid" 2>/dev/null; then
         rm -f "$pidfile"
         report_error "松下同步服务启动后异常退出，请查看日志 $logfile。"
         exit 1
       fi
-      if "$binary" -socket "$socket" -check >> "$logfile" 2>&1; then exit 0; fi
+      if healthy && is_service_pid "$pid"; then exit 0; fi
       sleep 1
     done
-    if running; then kill "$pid"; fi
+    if is_service_pid "$pid"; then kill "$pid"; fi
     rm -f "$pidfile"
     report_error "松下同步服务启动超时，健康检查未通过，请查看日志 $logfile。"
     exit 1
     ;;
   stop)
-    if running; then
+    if recover_running; then
       kill "$pid" || {
         report_error "无法向松下同步进程（PID $pid）发送停止信号。"
         exit 1
       }
       for attempt in 1 2 3 4 5 6 7 8 9 10; do
-        if ! running; then break; fi
+        if ! is_service_pid "$pid"; then break; fi
         sleep 1
       done
-      if running; then
+      if is_service_pid "$pid"; then
         report_error "松下同步进程（PID $pid）在超时时间内未停止。"
         exit 1
       fi
@@ -78,7 +143,7 @@ case "${1:-}" in
     rm -f "$pidfile"
     ;;
   status)
-    if running && "$binary" -socket "$socket" -check >/dev/null 2>&1; then exit 0; fi
+    if recover_running && healthy; then exit 0; fi
     exit 3
     ;;
   *)
