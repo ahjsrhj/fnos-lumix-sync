@@ -346,6 +346,79 @@ func TestTaskAPIRequiresHeaderAndSession(t *testing.T) {
 	}
 }
 
+func TestStartTaskRejectsDisconnectedSession(t *testing.T) {
+	runtime := taskFixture(t)
+	runtime.pairing.Connected = false
+	if err := runtime.StartTask(); err == nil {
+		t.Fatal("disconnected camera session was reused")
+	}
+	if status := runtime.Task(); status.State != "idle" {
+		t.Fatalf("disconnected task should not start: %+v", status)
+	}
+}
+
+func TestTaskCriticalFailureInvalidatesSession(t *testing.T) {
+	runtime := taskFixture(t)
+	runtime.config.AutoDisconnectAfterSync = false
+	monitorStopped := make(chan struct{}, 1)
+	runtime.monitorCancel = func() {
+		select {
+		case monitorStopped <- struct{}{}:
+		default:
+		}
+	}
+	runtime.runTask = func(context.Context, Config, cameraSession, string, func(syncengine.Progress)) (syncengine.Progress, error) {
+		return syncengine.Progress{Failed: 1}, errors.New("camera rejected playback mode: err_critical")
+	}
+	if err := runtime.StartTask(); err != nil {
+		t.Fatal(err)
+	}
+	status := waitTask(t, runtime)
+	if status.State != "failed" || !strings.Contains(status.LastError, "err_critical") {
+		t.Fatalf("critical task failure was not surfaced: %+v", status)
+	}
+	pairing := runtime.PairingStatus()
+	if !pairing.Paired || pairing.Connected {
+		t.Fatalf("critical failure left the dead session connected: %+v", pairing)
+	}
+	runtime.mu.RLock()
+	camera := runtime.camera
+	runtime.mu.RUnlock()
+	if camera != nil {
+		t.Fatal("critical failure retained a reusable camera session")
+	}
+	select {
+	case <-monitorStopped:
+	default:
+		t.Fatal("critical failure did not stop the monitor")
+	}
+	if err := runtime.StartTask(); err == nil {
+		t.Fatal("dead session was accepted by a second sync")
+	}
+}
+
+func TestTaskWrappedConnectionResetInvalidatesSession(t *testing.T) {
+	runtime := taskFixture(t)
+	runtime.config.AutoDisconnectAfterSync = false
+	runtime.runTask = func(context.Context, Config, cameraSession, string, func(syncengine.Progress)) (syncengine.Progress, error) {
+		return syncengine.Progress{Failed: 1}, &syncengine.ItemFailure{
+			FileName: "P1000001.JPG",
+			Attempts: 2,
+			Cause:    errors.New("media request failed: read tcp: connection reset by peer"),
+		}
+	}
+	if err := runtime.StartTask(); err != nil {
+		t.Fatal(err)
+	}
+	status := waitTask(t, runtime)
+	if status.State != "failed" || !strings.Contains(status.LastError, "连接被重置") {
+		t.Fatalf("wrapped reset failure was not surfaced: %+v", status)
+	}
+	if pairing := runtime.PairingStatus(); !pairing.Paired || pairing.Connected {
+		t.Fatalf("wrapped reset failure left the session connected: %+v", pairing)
+	}
+}
+
 func TestTaskAPIStartAccepted(t *testing.T) {
 	runtime := taskFixture(t)
 	runtime.runTask = func(ctx context.Context, config Config, camera cameraSession, statePath string, update func(syncengine.Progress)) (syncengine.Progress, error) {

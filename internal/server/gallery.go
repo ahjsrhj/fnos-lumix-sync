@@ -135,6 +135,7 @@ func (runtime *Runtime) BrowseGallery(ctx context.Context, objectID string, star
 	if err != nil {
 		return GalleryResponse{}, errors.New("相机控制地址无效。")
 	}
+	cameraClient.SetCameraIO(runtime.cameraIO)
 
 	runtime.galleryMu.Lock()
 	needPlayback := forceRefresh || runtime.playbackReadyRun != run
@@ -159,10 +160,12 @@ func (runtime *Runtime) BrowseGallery(ctx context.Context, objectID string, star
 	if err != nil {
 		return GalleryResponse{}, errors.New("相机图库地址无效。")
 	}
+	galleryClient.SetCameraIO(runtime.cameraIO)
 	mediaClient, err := lumixsync.NewMediaClient(ip.String(), camera.token, nil)
 	if err != nil {
 		return GalleryResponse{}, errors.New("相机媒体客户端初始化失败。")
 	}
+	mediaClient.SetCameraIO(runtime.cameraIO)
 
 	browseWithRetry := func(rawStart, rawCount int) (lumixsync.GalleryPage, error) {
 		page, err := galleryClient.Browse(ctx, objectID, rawStart, rawCount)
@@ -410,6 +413,7 @@ func (runtime *Runtime) FetchGalleryThumb(ctx context.Context, itemID, size stri
 	if err != nil {
 		return nil, "", "", errThumbNotFound
 	}
+	mediaClient.SetCameraIO(runtime.cameraIO)
 
 	sem := runtime.thumbSem
 	if sem != nil {
@@ -543,6 +547,7 @@ func (runtime *Runtime) DeleteGalleryItems(ctx context.Context, user GatewayUser
 		if err != nil {
 			return GalleryDeleteResponse{}, errors.New("相机控制地址无效。")
 		}
+		cameraClient.SetCameraIO(runtime.cameraIO)
 		runtime.galleryMu.Lock()
 		needPlayback = runtime.playbackReadyRun != run
 		runtime.galleryMu.Unlock()
@@ -559,6 +564,7 @@ func (runtime *Runtime) DeleteGalleryItems(ctx context.Context, user GatewayUser
 		if err != nil {
 			return GalleryDeleteResponse{}, errors.New("相机图库地址无效。")
 		}
+		galleryClient.SetCameraIO(runtime.cameraIO)
 	}
 
 	destroyWithRetry := func(objectID string) error {

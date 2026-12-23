@@ -34,6 +34,38 @@ var (
 	ErrCameraBusy       = errors.New("camera is busy")
 )
 
+// CameraResultError preserves the exact <result> value returned by cam.cgi so
+// callers can log and classify errors such as err_critical or err_busy.
+type CameraResultError struct {
+	Operation string
+	Result    string
+}
+
+func (err *CameraResultError) Error() string {
+	operation := strings.TrimSpace(err.Operation)
+	if operation == "" {
+		operation = "request"
+	}
+	result := strings.TrimSpace(err.Result)
+	if result == "" {
+		return "camera rejected " + operation
+	}
+	return "camera rejected " + operation + ": " + result
+}
+
+func (err *CameraResultError) Is(target error) bool {
+	return target == ErrCameraBusy && strings.EqualFold(strings.TrimSpace(err.Result), "err_busy")
+}
+
+// CameraResult extracts the exact camera <result> value from an error chain.
+func CameraResult(err error) string {
+	var resultErr *CameraResultError
+	if errors.As(err, &resultErr) {
+		return strings.TrimSpace(resultErr.Result)
+	}
+	return ""
+}
+
 type PairingMode int
 
 const (
@@ -46,6 +78,7 @@ type Client struct {
 	base       *url.URL
 	http       *http.Client
 	retryDelay time.Duration
+	io         *CameraIO
 }
 
 func NewClient(base string, transport *http.Client) (*Client, error) {
@@ -60,6 +93,12 @@ func NewClient(base string, transport *http.Client) (*Client, error) {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	client = *WithTracing(&client, "cam.cgi")
 	return &Client{base: parsed, http: &client, retryDelay: time.Second}, nil
+}
+
+// SetCameraIO installs the per-camera request coordinator shared by all camera
+// control, UPnP, and media clients.
+func (client *Client) SetCameraIO(io *CameraIO) {
+	client.io = io
 }
 
 func NewClientID() (string, error) {
@@ -354,6 +393,28 @@ func (pairing *Pairing) Cancel(ctx context.Context) error {
 }
 
 func (client *Client) GetState(ctx context.Context, session string) (string, error) {
+	return client.getState(ctx, session)
+}
+
+// GetStateQuiet performs the same request without per-request cam.cgi trace
+// logs. It is used for keepalives; callers must log failures themselves.
+func (client *Client) GetStateQuiet(ctx context.Context, session string) (string, error) {
+	return client.getState(withQuietCameraRequest(ctx), session)
+}
+
+// TryGetStateQuiet skips the request instead of waiting when another camera
+// operation currently owns the I/O coordinator.
+func (client *Client) TryGetStateQuiet(ctx context.Context, session string) (string, error) {
+	var body string
+	err := client.io.TryDo(ctx, func(lockedCtx context.Context) error {
+		var stateErr error
+		body, stateErr = client.getState(withQuietCameraRequest(lockedCtx), session)
+		return stateErr
+	})
+	return body, err
+}
+
+func (client *Client) getState(ctx context.Context, session string) (string, error) {
 	if strings.ContainsAny(session, "\r\n") {
 		return "", errors.New("invalid session")
 	}
@@ -367,11 +428,14 @@ func (client *Client) GetState(ctx context.Context, session string) (string, err
 	if xml.Unmarshal([]byte(body), &state) != nil {
 		return "", errors.New("invalid camera state response")
 	}
+	result := strings.TrimSpace(state.Result)
 	switch {
-	case strings.EqualFold(strings.TrimSpace(state.Result), "ok"):
+	case strings.EqualFold(result, "ok"):
 		return body, nil
-	case strings.EqualFold(strings.TrimSpace(state.Result), "err_busy"):
-		return body, ErrCameraBusy
+	case strings.EqualFold(result, "err_busy"):
+		return body, &CameraResultError{Operation: "state request", Result: result}
+	case result != "":
+		return body, &CameraResultError{Operation: "state request", Result: result}
 	default:
 		return "", errors.New("camera rejected state request")
 	}
@@ -388,7 +452,14 @@ func (client *Client) GetCapability(ctx context.Context, session string) (string
 	var reply struct {
 		Result string `xml:"result"`
 	}
-	if xml.Unmarshal([]byte(body), &reply) != nil || !strings.EqualFold(strings.TrimSpace(reply.Result), "ok") {
+	if xml.Unmarshal([]byte(body), &reply) != nil {
+		return "", errors.New("camera rejected capability request")
+	}
+	result := strings.TrimSpace(reply.Result)
+	if !strings.EqualFold(result, "ok") {
+		if result != "" {
+			return body, &CameraResultError{Operation: "capability request", Result: result}
+		}
 		return "", errors.New("camera rejected capability request")
 	}
 	return body, nil
@@ -412,6 +483,15 @@ func (client *Client) enterPlayback(ctx context.Context, session string) error {
 	for attempt := 0; attempt < accctrlMaxRetries; attempt++ {
 		body, err := client.get(ctx, "mode=camcmd&value=playmode", session)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if isTransientCameraTransportError(err) && attempt+1 < accctrlMaxRetries {
+				if waitErr := waitRetry(ctx, delay); waitErr != nil {
+					return waitErr
+				}
+				continue
+			}
 			return err
 		}
 		var reply struct {
@@ -424,7 +504,8 @@ func (client *Client) enterPlayback(ctx context.Context, session string) error {
 		if strings.EqualFold(res, "ok") || strings.EqualFold(res, "wifi_reset") {
 			return nil
 		}
-		if strings.EqualFold(res, "err_busy") && attempt+1 < accctrlMaxRetries {
+		retryable := strings.EqualFold(res, "err_busy") || strings.EqualFold(res, "err_reject")
+		if retryable && attempt+1 < accctrlMaxRetries {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -433,7 +514,7 @@ func (client *Client) enterPlayback(ctx context.Context, session string) error {
 			}
 		}
 		if res != "" {
-			return fmt.Errorf("camera rejected playback mode: %s", res)
+			return &CameraResultError{Operation: "playback mode", Result: res}
 		}
 		return errors.New("camera rejected playback mode")
 	}
@@ -475,7 +556,13 @@ func (client *Client) GetContentInfo(ctx context.Context, session, objectID stri
 		if strings.EqualFold(res, "err_non_support") || strings.EqualFold(res, "err_param") {
 			return ContentInfo{}, ErrUnsupported
 		}
-		return ContentInfo{}, fmt.Errorf("camera content info failed: %s", res)
+		if strings.EqualFold(res, "err_db") {
+			return ContentInfo{}, &CameraResultError{Operation: "media database", Result: res}
+		}
+		if res != "" {
+			return ContentInfo{}, &CameraResultError{Operation: "content info", Result: res}
+		}
+		return ContentInfo{}, errors.New("camera content info failed")
 	}
 	totalText := strings.TrimSpace(reply.TotalContent)
 	if totalText == "" || totalText == "4294967295" || totalText == "-1" {
@@ -495,9 +582,16 @@ func (client *Client) GetContentInfo(ctx context.Context, session, objectID stri
 }
 
 // EnsurePlaybackReady mirrors LUMIX Sync A5/a.l():
-// 1) mode=camcmd&value=playmode, 2) mode=getstate, 3) poll mode=get_content_info until media DB is ready.
+// 1) mode=camcmd&value=playmode, 2) getstate retry/stabilization,
+// 3) poll mode=get_content_info until media DB is ready.
 func (client *Client) EnsurePlaybackReady(ctx context.Context, session string) error {
 	if err := client.enterPlayback(ctx, session); err != nil {
+		return err
+	}
+	// A5/a.l() calls B5/a.F(null, 3, 10) immediately after playmode. The camera
+	// can still be transitioning from rec mode, so issuing get_content_info
+	// without this state handshake can produce err_critical.
+	if err := client.WaitForState(ctx, session); err != nil {
 		return err
 	}
 	delay := client.retryDelay
@@ -506,11 +600,28 @@ func (client *Client) EnsurePlaybackReady(ctx context.Context, session string) e
 	}
 	// Poll get_content_info until total_content_number is populated (matches A5/a.java:1002-1020).
 	const maxInfoAttempts = 15
+	criticalAttempts := 0
 	for attempt := 0; attempt < maxInfoAttempts; attempt++ {
 		info, err := client.GetContentInfo(ctx, session, "")
 		if err != nil {
 			if errors.Is(err, ErrUnsupported) {
 				return nil
+			}
+			// A short err_critical window can still occur while the media
+			// service finishes the rec -> play transition. Retry briefly, but
+			// preserve and return the real camera result after that.
+			if strings.EqualFold(CameraResult(err), "err_critical") && criticalAttempts+1 < 3 && attempt+1 < maxInfoAttempts {
+				criticalAttempts++
+				if waitErr := waitRetry(ctx, delay); waitErr != nil {
+					return waitErr
+				}
+				continue
+			}
+			if isTransientCameraTransportError(err) && attempt+1 < maxInfoAttempts {
+				if waitErr := waitRetry(ctx, delay); waitErr != nil {
+					return waitErr
+				}
+				continue
 			}
 			return err
 		}
@@ -518,46 +629,112 @@ func (client *Client) EnsurePlaybackReady(ctx context.Context, session string) e
 			return nil
 		}
 		if attempt+1 < maxInfoAttempts {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(delay):
+			if waitErr := waitRetry(ctx, delay); waitErr != nil {
+				return waitErr
 			}
 		}
 	}
 	return errors.New("camera media database did not become ready in time")
 }
 
+// WaitForState mirrors LUMIX Sync B5/a.F(): retry transient state replies so a
+// just-paired or just-switched camera has time to finish its mode transition.
+func (client *Client) WaitForState(ctx context.Context, session string) error {
+	const maxAttempts = 3
+	delay := client.retryDelay
+	if delay <= 0 {
+		delay = time.Second
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if _, err := client.GetState(ctx, session); err == nil {
+			return nil
+		} else {
+			lastErr = err
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			transitioning := errors.Is(err, ErrCameraBusy) ||
+				strings.EqualFold(CameraResult(err), "err_critical") ||
+				isTransientCameraTransportError(err)
+			if !transitioning || attempt+1 >= maxAttempts {
+				return err
+			}
+		}
+		if waitErr := waitRetry(ctx, delay); waitErr != nil {
+			return waitErr
+		}
+	}
+	return lastErr
+}
+
+func waitRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func isTransientCameraTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(DescribeError(err))
+	return strings.Contains(lower, "camera request failed") ||
+		strings.Contains(lower, "invalid camera response")
+}
+
 func (client *Client) get(ctx context.Context, rawQuery string, session string) (string, error) {
+	var body string
+	err := client.io.Do(ctx, func(lockedCtx context.Context) error {
+		var getErr error
+		body, getErr = client.getLocked(lockedCtx, rawQuery, session)
+		return getErr
+	})
+	return body, err
+}
+
+func (client *Client) getLocked(ctx context.Context, rawQuery string, session string) (string, error) {
 	endpoint := *client.base
 	endpoint.Path = "/cam.cgi"
 	endpoint.RawQuery = rawQuery
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
-		DefaultLogHub().Error("cam.cgi", "无法构造相机请求", map[string]string{
-			"base":  redactURL(client.base.String()),
-			"query": redactSensitiveParams(rawQuery),
-			"error": DescribeError(err),
-		})
+		if !isQuietCameraRequest(ctx) {
+			DefaultLogHub().Error("cam.cgi", "无法构造相机请求", map[string]string{
+				"base":  redactURL(client.base.String()),
+				"query": redactSensitiveParams(rawQuery),
+				"error": DescribeError(err),
+			})
+		}
 		return "", errors.New("cannot create camera request")
 	}
 	request.Header.Set("User-Agent", "LUMIX Sync")
 	setCameraSessionHeader(request, session)
-	DefaultLogHub().Debug("cam.cgi", "发起相机控制请求", map[string]string{
-		"url":          redactURL(endpoint.String()),
-		"query":        redactSensitiveParams(rawQuery),
-		"hasSession":   boolText(session != ""),
-		"sessionBytes": intText(int64(len(session))),
-	})
+	quiet := isQuietCameraRequest(ctx)
+	if !quiet {
+		DefaultLogHub().Debug("cam.cgi", "发起相机控制请求", map[string]string{
+			"url":          redactURL(endpoint.String()),
+			"query":        redactSensitiveParams(rawQuery),
+			"hasSession":   boolText(session != ""),
+			"sessionBytes": intText(int64(len(session))),
+		})
+	}
 	response, err := client.http.Do(request)
 	if err != nil {
-		DefaultLogHub().Error("cam.cgi", "相机请求失败", map[string]string{
-			"url":     redactURL(endpoint.String()),
-			"query":   redactSensitiveParams(rawQuery),
-			"elapsed": "see transport log",
-			"error":   DescribeNetError(err),
-			"ctx":     DescribeError(ctx.Err()),
-		})
+		if !quiet {
+			DefaultLogHub().Error("cam.cgi", "相机请求失败", map[string]string{
+				"url":     redactURL(endpoint.String()),
+				"query":   redactSensitiveParams(rawQuery),
+				"elapsed": "see transport log",
+				"error":   DescribeNetError(err),
+				"ctx":     DescribeError(ctx.Err()),
+			})
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", fmt.Errorf("camera request failed: %w", ctxErr)
 		}
@@ -565,28 +742,34 @@ func (client *Client) get(ctx context.Context, rawQuery string, session string) 
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		DefaultLogHub().Warn("cam.cgi", "相机返回非 200 状态", map[string]string{
-			"url":    redactURL(endpoint.String()),
-			"query":  redactSensitiveParams(rawQuery),
-			"status": response.Status,
-		})
+		if !quiet {
+			DefaultLogHub().Warn("cam.cgi", "相机返回非 200 状态", map[string]string{
+				"url":    redactURL(endpoint.String()),
+				"query":  redactSensitiveParams(rawQuery),
+				"status": response.Status,
+			})
+		}
 		return "", fmt.Errorf("camera returned HTTP %d", response.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 65537))
 	if err != nil || len(body) > 65536 {
-		DefaultLogHub().Warn("cam.cgi", "相机响应读取失败或超长", map[string]string{
-			"url":   redactURL(endpoint.String()),
-			"query": redactSensitiveParams(rawQuery),
-			"error": DescribeError(err),
-			"bytes": intText(int64(len(body))),
-		})
+		if !quiet {
+			DefaultLogHub().Warn("cam.cgi", "相机响应读取失败或超长", map[string]string{
+				"url":   redactURL(endpoint.String()),
+				"query": redactSensitiveParams(rawQuery),
+				"error": DescribeError(err),
+				"bytes": intText(int64(len(body))),
+			})
+		}
 		return "", errors.New("invalid camera response")
 	}
-	DefaultLogHub().Debug("cam.cgi", "相机响应内容", map[string]string{
-		"query": redactSensitiveParams(rawQuery),
-		"bytes": intText(int64(len(body))),
-		"body":  SanitizeBody(string(body), 400),
-	})
+	if !quiet {
+		DefaultLogHub().Debug("cam.cgi", "相机响应内容", map[string]string{
+			"query": redactSensitiveParams(rawQuery),
+			"bytes": intText(int64(len(body))),
+			"body":  SanitizeBody(string(body), 400),
+		})
+	}
 	return string(body), nil
 }
 

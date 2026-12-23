@@ -23,6 +23,7 @@ type MediaClient struct {
 	session     string
 	idleTimeout time.Duration
 	keepalive   func(context.Context)
+	io          *CameraIO
 }
 
 func NewMediaClient(cameraIP, session string, client *http.Client) (*MediaClient, error) {
@@ -53,15 +54,28 @@ func (client *MediaClient) SetKeepalive(keepalive func(context.Context)) {
 	client.keepalive = keepalive
 }
 
+// SetCameraIO installs the per-camera request coordinator. The media response
+// body holds the lease until EOF/Close so no other camera request can overlap
+// the stream; the keepalive callback runs synchronously from Read with a
+// context marked as already owning that lease.
+func (client *MediaClient) SetCameraIO(io *CameraIO) {
+	client.io = io
+}
+
 func (client *MediaClient) Open(ctx context.Context, rawURL string) (*http.Response, error) {
 	endpoint, err := client.parseURL(rawURL)
 	if err != nil {
 		return nil, err
 	}
-	requestCtx, cancel := context.WithCancel(ctx)
+	lockedCtx, release, err := client.io.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	requestCtx, cancel := context.WithCancel(lockedCtx)
 	request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
 		cancel()
+		release()
 		return nil, errors.New("invalid media request")
 	}
 	request.Header.Set("User-Agent", "LUMIX Sync")
@@ -69,6 +83,7 @@ func (client *MediaClient) Open(ctx context.Context, rawURL string) (*http.Respo
 	response, err := client.client.Do(request)
 	if err != nil {
 		cancel()
+		release()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -81,6 +96,7 @@ func (client *MediaClient) Open(ctx context.Context, rawURL string) (*http.Respo
 	if response.StatusCode != http.StatusOK {
 		response.Body.Close()
 		cancel()
+		release()
 		DefaultLogHub().Warn("media", "媒体下载返回非 200", map[string]string{
 			"url":    redactURL(endpoint.String()),
 			"status": response.Status,
@@ -92,8 +108,9 @@ func (client *MediaClient) Open(ctx context.Context, rawURL string) (*http.Respo
 		cancel:    cancel,
 		timeout:   client.idleTimeout,
 		url:       redactURL(endpoint.String()),
-		ctx:       ctx,
+		ctx:       lockedCtx,
 		keepalive: client.keepalive,
+		release:   release,
 		// Seed the second tracker so the first read does not immediately spend
 		// a keepalive; C5/a's callback only fires once the wall-clock second
 		// actually changes.
@@ -130,11 +147,13 @@ type idleTimeoutBody struct {
 	url       string
 	ctx       context.Context
 	keepalive func(context.Context)
+	release   func()
 
 	mu       sync.Mutex
 	timer    *time.Timer
 	closed   bool
 	timedOut bool
+	released bool
 	lastTick int64
 }
 
@@ -146,6 +165,7 @@ func (body *idleTimeoutBody) Read(buffer []byte) (int, error) {
 	}
 	if body.timedOut {
 		body.mu.Unlock()
+		body.releaseGate()
 		return 0, fmt.Errorf("%w for %s", ErrMediaStalled, body.timeout)
 	}
 	body.armLocked()
@@ -175,7 +195,11 @@ func (body *idleTimeoutBody) Read(buffer []byte) (int, error) {
 		keepalive(ctx)
 	}
 	if err != nil && timedOut {
+		body.releaseGate()
 		return count, fmt.Errorf("%w for %s: %v", ErrMediaStalled, body.timeout, err)
+	}
+	if err != nil {
+		body.releaseGate()
 	}
 	return count, err
 }
@@ -195,7 +219,20 @@ func (body *idleTimeoutBody) Close() error {
 
 	err := body.body.Close()
 	body.cancel()
+	body.releaseGate()
 	return err
+}
+
+func (body *idleTimeoutBody) releaseGate() {
+	body.mu.Lock()
+	if body.released || body.release == nil {
+		body.mu.Unlock()
+		return
+	}
+	body.released = true
+	release := body.release
+	body.mu.Unlock()
+	release()
 }
 
 func (body *idleTimeoutBody) armLocked() {

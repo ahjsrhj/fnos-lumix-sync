@@ -171,6 +171,68 @@ func TestMediaKeepaliveFailureDoesNotAbortTransfer(t *testing.T) {
 	}
 }
 
+func TestCameraIOLeaseAllowsReentrantQuietState(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+	}))
+	defer server.Close()
+	io := NewCameraIO()
+	client, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetCameraIO(io)
+	heldCtx, release, err := io.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if _, err := client.TryGetStateQuiet(context.Background(), "session"); !errors.Is(err, ErrCameraIOBusy) {
+		t.Fatalf("expected busy camera I/O lease, got %v", err)
+	}
+	if _, err := client.GetStateQuiet(heldCtx, "session"); err != nil {
+		t.Fatalf("reentrant synchronous keepalive failed: %v", err)
+	}
+}
+
+func TestMediaOpenHoldsCameraIOLeaseUntilClose(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/cam.cgi" {
+			fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+			return
+		}
+		fmt.Fprint(response, "image")
+	}))
+	defer server.Close()
+	ip, _, _ := net.SplitHostPort(server.Listener.Addr().String())
+	io := NewCameraIO()
+	media, err := NewMediaClient(ip, "session", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	media.SetCameraIO(io)
+	cameraClient, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cameraClient.SetCameraIO(io)
+
+	response, err := media.Open(context.Background(), server.URL+"/image.jpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cameraClient.TryGetStateQuiet(context.Background(), "session"); !errors.Is(err, ErrCameraIOBusy) {
+		response.Body.Close()
+		t.Fatalf("media stream did not hold the camera I/O lease: %v", err)
+	}
+	if err := response.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cameraClient.TryGetStateQuiet(context.Background(), "session"); err != nil {
+		t.Fatalf("camera I/O lease was not released on body close: %v", err)
+	}
+}
+
 func TestMediaRejectsForeignTargetsAndRedirects(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		http.Redirect(response, request, "http://example.com/private", http.StatusFound)

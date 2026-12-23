@@ -37,6 +37,9 @@ func (transport *TracingTransport) RoundTrip(request *http.Request) (*http.Respo
 	if base == nil {
 		base = http.DefaultTransport
 	}
+	if isQuietCameraRequest(request.Context()) {
+		return base.RoundTrip(request)
+	}
 	hub := transport.hub()
 	scope := transport.scope()
 	started := time.Now()

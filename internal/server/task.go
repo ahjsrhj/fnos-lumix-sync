@@ -25,6 +25,7 @@ type cameraSession struct {
 	device         lumixsync.Device
 	token          string
 	sessionless    bool
+	io             *lumixsync.CameraIO
 	syncMode       string
 	selectedIDs    map[string]bool
 	preloadedItems []lumixsync.GalleryItem
@@ -73,6 +74,9 @@ func (runtime *Runtime) StartTaskForUser(reqCtx context.Context, user GatewayUse
 	if runtime.pairCancel != nil {
 		return errors.New("pairing is in progress")
 	}
+	if !runtime.pairing.Paired || !runtime.pairing.Connected {
+		return errors.New("camera session is disconnected; pair the camera again")
+	}
 	if runtime.camera == nil || (!runtime.camera.sessionless && runtime.camera.token == "") || runtime.camera.device.UDN == "" {
 		return errors.New("a camera session is required")
 	}
@@ -83,6 +87,7 @@ func (runtime *Runtime) StartTaskForUser(reqCtx context.Context, user GatewayUse
 	runtime.cancel = cancel
 	runtime.task = TaskStatus{State: "running", StartedAt: time.Now().UTC()}
 	config, camera := runtime.config, *runtime.camera
+	camera.io = runtime.cameraIO
 	camera.syncMode = mode
 	camera.selectedIDs = selected
 	if mode == "selected" {
@@ -181,9 +186,16 @@ func (runtime *Runtime) executeTask(ctx context.Context, config Config, camera c
 	default:
 		runtime.task.State = "completed"
 	}
+	if runtime.task.State == "failed" && err != nil && isCameraSessionFailure(err) {
+		runtime.logs.Error("sync", "相机会话失效，已清除断线会话", map[string]string{
+			"error":  sanitizeLogError(err, camera.token),
+			"result": lumixsync.CameraResult(err),
+		})
+		runtime.markCameraDisconnectedLocked("同步期间相机会话失效，请确认相机在线后重新配对。")
+	}
 	// Releasing the session stops the keep-alive monitor so the camera's Wi-Fi
-	// session can time out after a successful transfer. Cancelled and failed
-	// tasks intentionally keep the live session so the user can retry directly.
+	// session can time out after a successful transfer. Non-session failures
+	// keep the live session so the user can retry directly.
 	if runtime.task.State == "completed" && config.AutoDisconnectAfterSync {
 		runtime.logs.Info("sync", "同步完成，已自动断开相机会话", nil)
 		_ = runtime.releaseCameraLocked("同步完成，已自动断开相机连接，可在设置中调整。")
@@ -213,6 +225,8 @@ func friendlyTaskError(err error) string {
 	switch {
 	case strings.Contains(msg, "HTTP 403"):
 		return "同步失败：相机会话已过期或被拒绝（HTTP 403），请重新配对后再试。"
+	case isCameraConnectionReset(err):
+		return "同步失败：相机连接被重置或会话异常（err_critical），请给相机充电、重启相机并重新配对后再试。"
 	case strings.Contains(msg, "playback mode"):
 		return "同步失败：无法切换相机到回放模式，请确认相机在线且未处于拍摄中。"
 	case strings.Contains(msg, "media database"):
@@ -227,8 +241,6 @@ func friendlyTaskError(err error) string {
 		return "同步失败：保存目录不存在或不可访问，请在设置中重新选择保存目录。"
 	case strings.Contains(lower, "no space left on device"):
 		return "同步失败：NAS 目标存储空间不足，请清理空间或更换保存目录。"
-	case isCameraConnectionReset(err):
-		return "同步失败：相机连接被重置或会话异常（err_critical），请给相机充电、重启相机并重新配对后再试。"
 	default:
 		return "同步失败；请检查相机状态、网络与目标目录。"
 	}
@@ -238,9 +250,23 @@ func isCameraConnectionReset(err error) bool {
 	if err == nil {
 		return false
 	}
-	lower := strings.ToLower(err.Error())
+	lower := strings.ToLower(lumixsync.DescribeError(err))
 	return strings.Contains(lower, "connection reset") ||
-		strings.Contains(lower, "err_critical") ||
+		strings.Contains(lower, "err_critical")
+}
+
+func isCameraSessionFailure(err error) bool {
+	if isCameraConnectionReset(err) {
+		return true
+	}
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(lumixsync.DescribeError(err))
+	return strings.Contains(lower, "http 403") ||
+		strings.Contains(lower, "invalid session") ||
+		strings.Contains(lower, "session expired") ||
+		strings.Contains(lower, "err_session") ||
 		strings.Contains(lower, "camera rejected state request")
 }
 
@@ -253,6 +279,11 @@ func runCameraTask(ctx context.Context, config Config, camera cameraSession, sta
 	if err != nil {
 		return syncengine.Progress{}, err
 	}
+	cameraIO := camera.io
+	if cameraIO == nil {
+		cameraIO = lumixsync.NewCameraIO()
+	}
+	cameraClient.SetCameraIO(cameraIO)
 	// Always issue mode=camcmd&value=playmode and wait for media DB readiness, even when the
 	// camera already reports cammode=play: the DLNA ContentDirectory tree is only published
 	// after that command, so skipping it makes Browse fail with UPnP 701 "No such object".
@@ -263,6 +294,7 @@ func runCameraTask(ctx context.Context, config Config, camera cameraSession, sta
 	if err != nil {
 		return syncengine.Progress{}, err
 	}
+	gallery.SetCameraIO(cameraIO)
 	if err := waitGalleryPublished(ctx, cameraClient, gallery, camera.token); err != nil {
 		return syncengine.Progress{}, err
 	}
@@ -270,21 +302,29 @@ func runCameraTask(ctx context.Context, config Config, camera cameraSession, sta
 	if err != nil {
 		return syncengine.Progress{}, err
 	}
+	media.SetCameraIO(cameraIO)
 	// LUMIX Sync keeps the camera session alive during a transfer from the media
 	// read loop itself (C5/a's progress callback issues getstate once per second
-	// and reads pause while it runs), while service/c.v() skips the global poll
-	// for the whole transfer. Wiring the same keepalive here, and letting
-	// monitorConnection stand down while the task runs, keeps a single request
-	// stream on the camera instead of two concurrent ones.
+	// and reads pause while it runs). The shared CameraIO lease blocks the global
+	// monitor for the duration of the stream, while the monitor remains available
+	// to fill keepalive gaps during playmode waits, Browse, scans, and backoff.
 	media.SetKeepalive(func(keepCtx context.Context) {
 		stateCtx, cancel := context.WithTimeout(keepCtx, 4*time.Second)
 		defer cancel()
-		if _, err := cameraClient.GetState(stateCtx, camera.token); err != nil {
+		started := time.Now()
+		if _, err := cameraClient.GetStateQuiet(stateCtx, camera.token); err != nil {
 			// A busy or failed keepalive must not abort the transfer: LUMIX
 			// Sync's callback simply returns and retries on the next second.
-			lumixsync.DefaultLogHub().Debug("sync", "传输期保活未取得状态", map[string]string{
-				"error": lumixsync.DescribeError(err),
-			})
+			if keepCtx.Err() == nil {
+				fields := map[string]string{
+					"elapsed": time.Since(started).Round(time.Millisecond).String(),
+					"error":   lumixsync.DescribeError(err),
+				}
+				if result := lumixsync.CameraResult(err); result != "" {
+					fields["result"] = result
+				}
+				lumixsync.DefaultLogHub().Warn("sync", "传输期心跳失败", fields)
+			}
 		}
 	})
 	store, err := syncengine.OpenStore(statePath)

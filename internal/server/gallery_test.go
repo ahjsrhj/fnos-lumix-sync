@@ -36,6 +36,9 @@ func TestGalleryBrowseAndThumbProxy(t *testing.T) {
 					fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
 					return
 				}
+			case "getstate":
+				fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+				return
 			case "get_content_info":
 				fmt.Fprint(response, "<camrply><result>ok</result><total_content_number>1</total_content_number><current_position>0</current_position></camrply>")
 				return
@@ -198,6 +201,8 @@ func TestGalleryNewestFirstAndOrientation(t *testing.T) {
 			q := request.URL.Query()
 			switch q.Get("mode") {
 			case "camcmd":
+				fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+			case "getstate":
 				fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
 			case "get_content_info":
 				fmt.Fprintf(response, "<camrply><result>ok</result><total_content_number>%d</total_content_number><current_position>0</current_position></camrply>", len(allItems))
@@ -426,6 +431,8 @@ func TestGallerySyncedReadsThumbAndPreviewFromNAS(t *testing.T) {
 			switch q.Get("mode") {
 			case "camcmd":
 				fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+			case "getstate":
+				fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
 			case "get_content_info":
 				fmt.Fprint(response, "<camrply><result>ok</result><total_content_number>2</total_content_number><current_position>0</current_position></camrply>")
 			}
@@ -545,6 +552,8 @@ func TestGalleryDeleteNASCameraAndBoth(t *testing.T) {
 			q := request.URL.Query()
 			switch q.Get("mode") {
 			case "camcmd":
+				fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+			case "getstate":
 				fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
 			case "get_content_info":
 				fmt.Fprint(response, "<camrply><result>ok</result><total_content_number>4</total_content_number><current_position>0</current_position></camrply>")

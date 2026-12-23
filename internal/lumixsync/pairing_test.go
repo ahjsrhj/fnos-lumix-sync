@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -140,6 +141,76 @@ func TestGetStateDistinguishesCameraBusy(t *testing.T) {
 	}
 	if _, err := client.GetState(context.Background(), "session"); !errors.Is(err, ErrCameraBusy) {
 		t.Fatalf("expected ErrCameraBusy, got %v", err)
+	}
+}
+
+func TestGetStatePreservesCameraResult(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		fmt.Fprint(response, "<camrply><result>err_critical</result></camrply>")
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.GetState(context.Background(), "session")
+	if err == nil || !strings.Contains(err.Error(), "camera rejected state request: err_critical") {
+		t.Fatalf("camera result was lost: %v", err)
+	}
+	if got := CameraResult(err); got != "err_critical" {
+		t.Fatalf("unexpected camera result: %q", got)
+	}
+}
+
+func TestWaitForStateRetriesBusy(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		calls++
+		if calls == 1 {
+			fmt.Fprint(response, "<camrply><result>err_busy</result></camrply>")
+			return
+		}
+		fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.retryDelay = 1
+	if err := client.WaitForState(context.Background(), "session"); err != nil {
+		t.Fatalf("WaitForState failed: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected busy state to be retried once, got %d calls", calls)
+	}
+}
+
+func TestGetStateQuietSuppressesRequestLogs(t *testing.T) {
+	var critical int32
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if atomic.LoadInt32(&critical) != 0 {
+			fmt.Fprint(response, "<camrply><result>err_critical</result></camrply>")
+			return
+		}
+		fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before := DefaultLogHub().LastSeq()
+	if _, err := client.GetStateQuiet(context.Background(), "session"); err != nil {
+		t.Fatalf("quiet state request failed: %v", err)
+	}
+	atomic.StoreInt32(&critical, 1)
+	if _, err := client.GetStateQuiet(context.Background(), "session"); err == nil {
+		t.Fatal("expected err_critical")
+	}
+	if entries := DefaultLogHub().Snapshot(before, 100); len(entries) != 0 {
+		t.Fatalf("quiet keepalive emitted %d log entries: %+v", len(entries), entries)
 	}
 }
 

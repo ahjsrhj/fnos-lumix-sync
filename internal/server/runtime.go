@@ -99,11 +99,14 @@ type Runtime struct {
 	pairCancel       context.CancelFunc
 	activePairing    *lumixsync.Pairing
 	monitorCancel    context.CancelFunc
+	monitorDone      chan struct{}
+	monitorStopWait  time.Duration
 	pairRun          uint64
 	discover         func(context.Context) ([]lumixsync.Device, error)
 	probeAddress     func(context.Context, string) (lumixsync.Device, error)
 	pollInterval     time.Duration
 	monitorInterval  time.Duration
+	cameraIO         *lumixsync.CameraIO
 	camera           *cameraSession
 	runTask          taskRunner
 	galleryMu        sync.Mutex
@@ -136,6 +139,8 @@ func NewRuntime(version, configPath string) (*Runtime, error) {
 		},
 		pollInterval:    time.Second,
 		monitorInterval: time.Second,
+		monitorStopWait: 2 * time.Second,
+		cameraIO:        lumixsync.NewCameraIO(),
 		runTask:         runCameraTask,
 		thumbClient:     &http.Client{Transport: thumbTransport, Timeout: 20 * time.Second},
 		thumbSem:        make(chan struct{}, 1),

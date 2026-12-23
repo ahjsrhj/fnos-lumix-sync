@@ -31,18 +31,20 @@ func (runtime *Runtime) PairingStatus() PairingStatus {
 
 func (runtime *Runtime) StartPairing() error {
 	runtime.mu.Lock()
-	defer runtime.mu.Unlock()
 	if runtime.pairCancel != nil || runtime.task.State == "running" {
 		runtime.logs.Warn("pairing", "启动配对被拒绝", map[string]string{
 			"pairingInProgress": fmt.Sprintf("%t", runtime.pairCancel != nil),
 			"taskState":         runtime.task.State,
 		})
+		runtime.mu.Unlock()
 		return errors.New("pairing already in progress")
 	}
+	oldMonitorDone := runtime.monitorDone
 	if runtime.monitorCancel != nil {
 		runtime.monitorCancel()
 		runtime.monitorCancel = nil
 	}
+	runtime.monitorDone = nil
 	runtime.camera = nil
 	runtime.activePairing = nil
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -60,8 +62,30 @@ func (runtime *Runtime) StartPairing() error {
 		"mode":          map[bool]string{true: "manual", false: "ssdp"}[strings.TrimSpace(runtime.config.CameraAddress) != ""],
 		"timeout":       "2m",
 	})
+	runtime.mu.Unlock()
+
+	runtime.waitForMonitorStop(oldMonitorDone)
 	go runtime.runPairing(ctx, run)
 	return nil
+}
+
+func (runtime *Runtime) waitForMonitorStop(done <-chan struct{}) {
+	if done == nil {
+		return
+	}
+	wait := runtime.monitorStopWait
+	if wait <= 0 {
+		wait = 2 * time.Second
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		runtime.logs.Warn("pairing", "等待旧心跳停止超时，继续串行发起新配对", map[string]string{
+			"timeout": wait.String(),
+		})
+	}
 }
 
 func (runtime *Runtime) CancelPairing() bool {
@@ -245,6 +269,7 @@ func (runtime *Runtime) runPairing(ctx context.Context, run uint64) {
 		fail("相机地址无效。")
 		return
 	}
+	client.SetCameraIO(runtime.cameraIO)
 	name := device.Model
 	if name == "" {
 		name = device.Name
@@ -322,7 +347,7 @@ func (runtime *Runtime) runPairing(ctx context.Context, run uint64) {
 			})
 			// LUMIX Sync's B5/a.F() only accepts a real state reply; err_busy
 			// retries and then returns null, so busy must not complete pairing.
-			if _, err := client.GetState(ctx, result.Session); err != nil {
+			if err := client.WaitForState(ctx, result.Session); err != nil {
 				runtime.logs.Error("pairing", "读取相机会话状态失败", map[string]string{"error": lumixsync.DescribeError(err)})
 				fail("相机会话状态读取失败。")
 				return
@@ -344,6 +369,7 @@ func (runtime *Runtime) runPairing(ctx context.Context, run uint64) {
 					device:      device,
 					token:       result.Session,
 					sessionless: result.Session == "",
+					io:          runtime.cameraIO,
 				}
 				runtime.pairing = status
 				if runtime.pairCancel != nil {
@@ -354,8 +380,13 @@ func (runtime *Runtime) runPairing(ctx context.Context, run uint64) {
 					runtime.monitorCancel()
 				}
 				monitorCtx, monitorCancel := context.WithCancel(context.Background())
+				monitorDone := make(chan struct{})
 				runtime.monitorCancel = monitorCancel
-				go runtime.monitorConnection(monitorCtx, run, client, result.Session)
+				runtime.monitorDone = monitorDone
+				go func() {
+					defer close(monitorDone)
+					runtime.monitorConnection(monitorCtx, run, client, result.Session)
+				}()
 			}
 			runtime.mu.Unlock()
 			runtime.logs.Info("pairing", "配对完成，已启动心跳监测", map[string]string{
@@ -397,12 +428,13 @@ func (runtime *Runtime) runPairing(ctx context.Context, run uint64) {
 // monitorConnection mirrors LUMIX Sync's CameraWatchLoop (service/c.v()),
 // periodically polling read-only mode=getstate to keep the camera Wi-Fi session alive and detect disconnects.
 //
-// LUMIX Sync pauses this loop for the whole duration of a transfer: service/c.g()
-// raises the transfer flag, service/c.v() skips every status poll while it is set,
-// and the transfer's own progress callback issues getstate once per second instead.
-// Polling here during a transfer would put two concurrent request streams on the
-// camera, which is exactly what the official client avoids.
+// The keepalive remains active during non-stream task phases (playmode waits,
+// Browse discovery, local scans, and retry backoff), but every request goes
+// through the shared CameraIO lease. While a media stream owns that lease this
+// loop skips instead of overlapping, and the media read loop issues its own
+// synchronous quiet getstate once per second.
 func (runtime *Runtime) monitorConnection(ctx context.Context, run uint64, client *lumixsync.Client, session string) {
+	client.SetCameraIO(runtime.cameraIO)
 	interval := runtime.monitorInterval
 	if interval <= 0 {
 		interval = time.Second
@@ -412,6 +444,7 @@ func (runtime *Runtime) monitorConnection(ctx context.Context, run uint64, clien
 
 	const maxConsecutiveFailures = 3
 	failures := 0
+	successLogged := false
 	runtime.logs.Info("monitor", "心跳监测已启动", map[string]string{"interval": interval.String(), "sessionPresent": fmt.Sprintf("%t", session != "")})
 	for {
 		select {
@@ -422,29 +455,36 @@ func (runtime *Runtime) monitorConnection(ctx context.Context, run uint64, clien
 		}
 		runtime.mu.RLock()
 		stale := runtime.pairRun != run
-		transferring := runtime.task.State == "running"
 		runtime.mu.RUnlock()
 		if stale {
 			return
 		}
-		if transferring {
-			// The transfer progress callback owns the session keepalive while
-			// media bytes are flowing; stay silent so the camera only ever sees
-			// one request stream at a time.
-			failures = 0
-			continue
-		}
 		checkCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		started := time.Now()
-		_, err := client.GetState(checkCtx, session)
+		_, err := client.TryGetStateQuiet(checkCtx, session)
 		cancel()
 		if ctx.Err() != nil {
 			runtime.logs.Info("monitor", "心跳监测被取消", nil)
 			return
 		}
-		if err == nil {
-			runtime.logs.Debug("monitor", "心跳成功", map[string]string{"elapsed": time.Since(started).Round(time.Millisecond).String()})
+		if errors.Is(err, lumixsync.ErrCameraIOBusy) {
 			failures = 0
+			continue
+		}
+		elapsed := time.Since(started).Round(time.Millisecond).String()
+		if err == nil {
+			previousFailures := failures
+			failures = 0
+			if previousFailures > 0 {
+				runtime.logs.Info("monitor", "心跳已恢复", map[string]string{
+					"elapsed": elapsed,
+					"after":   strconv.Itoa(previousFailures),
+				})
+				successLogged = true
+			} else if !successLogged {
+				runtime.logs.Info("monitor", "心跳连接正常", map[string]string{"elapsed": elapsed})
+				successLogged = true
+			}
 			runtime.mu.Lock()
 			if runtime.pairRun == run && !runtime.pairing.Connected {
 				runtime.pairing.Connected = true
@@ -457,29 +497,54 @@ func (runtime *Runtime) monitorConnection(ctx context.Context, run uint64, clien
 		// retries, and finally returns null, which service/c.v() then reads as a
 		// disconnect. Busy is not a valid session state.
 		failures++
-		runtime.logs.Warn("monitor", "心跳失败", map[string]string{
+		fields := map[string]string{
 			"failure": strconv.Itoa(failures),
 			"max":     strconv.Itoa(maxConsecutiveFailures),
-			"elapsed": time.Since(started).Round(time.Millisecond).String(),
+			"elapsed": elapsed,
 			"error":   lumixsync.DescribeError(err),
-		})
+		}
+		if result := lumixsync.CameraResult(err); result != "" {
+			fields["result"] = result
+		}
+		runtime.logs.Warn("monitor", "心跳失败", fields)
 		if failures >= maxConsecutiveFailures {
 			runtime.mu.Lock()
 			if runtime.pairRun == run {
-				runtime.logs.Error("monitor", "相机会话已断开（连续心跳失败）", map[string]string{
+				disconnectFields := map[string]string{
 					"failures": strconv.Itoa(failures),
+					"elapsed":  elapsed,
 					"error":    lumixsync.DescribeError(err),
-				})
-				runtime.pairing.Connected = false
-				runtime.pairing.Message = "相机会话已断开，请确认相机在线后重新配对。"
-				if runtime.monitorCancel != nil {
-					runtime.monitorCancel()
-					runtime.monitorCancel = nil
 				}
+				if result := lumixsync.CameraResult(err); result != "" {
+					disconnectFields["result"] = result
+				}
+				runtime.logs.Error("monitor", "相机会话已断开（连续心跳失败）", disconnectFields)
+				runtime.markCameraDisconnectedLocked("相机会话已断开，请确认相机在线后重新配对。")
 			}
 			runtime.mu.Unlock()
 			return
 		}
+	}
+}
+
+// markCameraDisconnectedLocked invalidates the dead session so tasks and
+// gallery requests cannot reuse it, stops the monitor, and leaves Paired=true
+// with Connected=false so the UI starts a fresh pairing flow on the next sync.
+func (runtime *Runtime) markCameraDisconnectedLocked(message string) {
+	hadSession := runtime.camera != nil || runtime.pairing.Connected || runtime.monitorCancel != nil
+	runtime.camera = nil
+	runtime.pairing.Paired = true
+	runtime.pairing.Connected = false
+	if runtime.pairing.State == "" || runtime.pairing.State == "paired" {
+		runtime.pairing.State = "paired"
+	}
+	runtime.pairing.Message = message
+	if runtime.monitorCancel != nil {
+		runtime.monitorCancel()
+		runtime.monitorCancel = nil
+	}
+	if hadSession {
+		runtime.pairRun++
 	}
 }
 

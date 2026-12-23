@@ -56,6 +56,7 @@ type GalleryClient struct {
 	origin      *url.URL
 	controlPath string
 	client      *http.Client
+	io          *CameraIO
 }
 
 func NewGalleryClient(origin string, client *http.Client) (*GalleryClient, error) {
@@ -84,10 +85,26 @@ func NewGalleryClientWithPath(origin, controlPath string, client *http.Client) (
 	return &GalleryClient{origin: parsed, controlPath: path, client: &copyClient}, nil
 }
 
+// SetCameraIO installs the per-camera request coordinator shared with cam.cgi
+// and media transfers.
+func (gallery *GalleryClient) SetCameraIO(io *CameraIO) {
+	gallery.io = io
+}
+
 func (gallery *GalleryClient) Browse(ctx context.Context, objectID string, start, count int) (GalleryPage, error) {
 	if objectID == "" || len(objectID) > 256 || start < 0 || count < 1 || count > 500 {
 		return GalleryPage{}, errors.New("invalid gallery page request")
 	}
+	var page GalleryPage
+	err := gallery.io.Do(ctx, func(lockedCtx context.Context) error {
+		var browseErr error
+		page, browseErr = gallery.browse(lockedCtx, objectID, start, count)
+		return browseErr
+	})
+	return page, err
+}
+
+func (gallery *GalleryClient) browse(ctx context.Context, objectID string, start, count int) (GalleryPage, error) {
 	var escaped bytes.Buffer
 	if err := xml.EscapeText(&escaped, []byte(objectID)); err != nil {
 		return GalleryPage{}, errors.New("invalid object ID")
@@ -219,6 +236,12 @@ func (gallery *GalleryClient) DestroyObject(ctx context.Context, objectID string
 	if objectID == "" || len(objectID) > 256 {
 		return errors.New("invalid gallery object ID")
 	}
+	return gallery.io.Do(ctx, func(lockedCtx context.Context) error {
+		return gallery.destroyObject(lockedCtx, objectID)
+	})
+}
+
+func (gallery *GalleryClient) destroyObject(ctx context.Context, objectID string) error {
 	var escaped bytes.Buffer
 	if err := xml.EscapeText(&escaped, []byte(objectID)); err != nil {
 		return errors.New("invalid object ID")
