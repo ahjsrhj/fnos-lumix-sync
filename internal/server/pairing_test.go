@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"fnos-lumix-sync/internal/lumixsync"
+	"fnos-lumix-sync/internal/syncengine"
 )
 
 func TestClientIDPersistsPrivately(t *testing.T) {
@@ -345,5 +346,72 @@ func TestDisconnectCameraRejectedWhileTaskRunning(t *testing.T) {
 	}
 	if !runtime.PairingStatus().Paired {
 		t.Fatal("camera must stay paired when disconnect is rejected")
+	}
+}
+
+func TestStartTaskImmediatelyAfterPairingCompletion(t *testing.T) {
+	camera := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		switch request.URL.Query().Get("type") {
+		case "req_acc_g":
+			fmt.Fprint(response, "ok,12345678")
+		case "req_acc_e":
+			fmt.Fprint(response, "ok,DC-S9,normal,0,race-session")
+		default:
+			if request.Header.Get("X-SESSION_ID") != "race-session" {
+				t.Error("pairing session was not attached to the immediate task request")
+			}
+			fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+		}
+	}))
+	defer camera.Close()
+
+	runtime, err := NewRuntime("test", filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+	runtime.config.TargetDirectory = t.TempDir()
+	runtime.config.AutoDisconnectAfterSync = false
+	runtime.pollInterval = time.Millisecond
+	runtime.monitorInterval = time.Hour
+	runtime.discover = func(context.Context) ([]lumixsync.Device, error) {
+		return []lumixsync.Device{{
+			Address:    strings.TrimPrefix(camera.URL, "http://"),
+			UDN:        "s9-udn",
+			Name:       "DC-S9",
+			Model:      "DC-S9",
+			Capability: "1",
+		}}, nil
+	}
+	started := make(chan struct{})
+	runtime.runTask = func(ctx context.Context, config Config, session cameraSession, statePath string, update func(syncengine.Progress)) (syncengine.Progress, error) {
+		close(started)
+		return syncengine.Progress{}, nil
+	}
+
+	if err := runtime.StartPairing(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		status := runtime.PairingStatus()
+		if status.Paired && status.Connected {
+			if err := runtime.StartTask(); err != nil {
+				t.Fatalf("task could not start immediately after pairing completed: %v", err)
+			}
+			break
+		}
+		if status.State == "error" {
+			t.Fatalf("pairing failed: %+v", status)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("task did not start after pairing completed")
+	}
+	if status := waitTask(t, runtime); status.State != "completed" || status.AutoDisconnected {
+		t.Fatalf("unexpected immediate task result: %+v", status)
 	}
 }

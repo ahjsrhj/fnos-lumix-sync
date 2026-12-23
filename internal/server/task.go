@@ -57,7 +57,7 @@ func (runtime *Runtime) StartTaskForUser(reqCtx context.Context, user GatewayUse
 			}
 		}
 		if len(selected) == 0 {
-			return errors.New("please select at least one photo to sync")
+			return errors.New("please select at least one media item to sync")
 		}
 	}
 	if targetDir := runtime.Config().TargetDirectory; targetDir != "" {
@@ -181,12 +181,13 @@ func (runtime *Runtime) executeTask(ctx context.Context, config Config, camera c
 	default:
 		runtime.task.State = "completed"
 	}
-	// The camera session is only needed while bytes are moving. Releasing it here
-	// stops the keep-alive monitor so the camera's Wi-Fi session can time out
-	// instead of being held open after the transfer is done.
-	if runtime.camera != nil || runtime.pairing.Paired || runtime.pairing.Connected {
-		runtime.logs.Info("sync", "同步结束，已释放相机会话", map[string]string{"state": runtime.task.State})
-		_ = runtime.releaseCameraLocked("同步已结束，相机会话已释放，下次同步时会重新配对。")
+	// Releasing the session stops the keep-alive monitor so the camera's Wi-Fi
+	// session can time out after a successful transfer. Cancelled and failed
+	// tasks intentionally keep the live session so the user can retry directly.
+	if runtime.task.State == "completed" && config.AutoDisconnectAfterSync {
+		runtime.logs.Info("sync", "同步完成，已自动断开相机会话", nil)
+		_ = runtime.releaseCameraLocked("同步完成，已自动断开相机连接，可在设置中调整。")
+		runtime.task.AutoDisconnected = true
 	}
 }
 

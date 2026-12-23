@@ -97,7 +97,7 @@ export function setupSteps({ config, pairing, task }) {
     {
       key: 'target',
       title: '选择保存目录',
-      detail: hasTarget ? config.targetDirectory : '指定 NAS 上存放照片的文件夹',
+      detail: hasTarget ? config.targetDirectory : '指定 NAS 上存放照片和视频的文件夹',
       done: hasTarget,
       action: 'settings',
       cta: hasTarget ? '更换' : '立即选择',
@@ -113,7 +113,7 @@ export function setupSteps({ config, pairing, task }) {
     {
       key: 'sync',
       title: '开始第一次同步',
-      detail: synced ? '已完成首次同步，可随时增量补齐' : '把相机中的照片增量备份到 NAS',
+      detail: synced ? '已完成首次同步，可随时增量补齐' : '把相机中的照片和视频增量备份到 NAS',
       done: synced,
       action: 'sync',
       cta: '开始同步',

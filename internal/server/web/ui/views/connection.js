@@ -6,7 +6,7 @@ import { pairingTone, pairingLabel } from '../core.js'
 export default {
   name: 'ConnectionView',
   components: { UiIcon },
-  props: { pairing: Object, config: Object },
+  props: { pairing: Object, config: Object, pendingSync: Boolean },
   emits: ['edit', 'pair', 'cancel', 'disconnect', 'logs'],
   setup(props) {
     const active = computed(() => ['discovering', 'pairing', 'awaiting_confirmation'].includes(props.pairing.state))
@@ -57,7 +57,7 @@ export default {
         </ol>
 
         <div class="note-grid">
-          <div class="note"><UiIcon name="lock"/><div><strong>只读访问</strong><span>只读取相机文件，不删除、不移动、不改写相机上的照片。</span></div></div>
+          <div class="note"><UiIcon name="lock"/><div><strong>只读访问</strong><span>只读取相机文件，不删除、不移动、不改写相机上的照片和视频。</span></div></div>
           <div class="note"><UiIcon name="wifi"/><div><strong>连接范围</strong><span>配对会话仅保存在内存，进程重启后需重新配对。</span></div></div>
         </div>
       </div>
@@ -92,6 +92,7 @@ export default {
         </div>
 
         <p class="tip" style="margin-top:14px"><UiIcon name="info"/><span>{{ pairing.message || '配对会话保存在内存中，进程重启后需重新配对。' }}</span></p>
+        <p class="callout ok" v-if="pendingSync" style="margin-top:14px"><UiIcon name="clock"/><span>已记录同步任务；配对完成后将自动开始同步并显示进度。</span></p>
 
         <div class="hero-actions" style="margin-top:14px">
           <button v-if="active" class="btn btn-danger btn-lg btn-block" @click="$emit('cancel')"><UiIcon name="stop"/>取消配对</button>

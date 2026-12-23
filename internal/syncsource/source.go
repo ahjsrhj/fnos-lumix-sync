@@ -289,24 +289,25 @@ func (source *Source) extractEntryItems(entry lumixsync.GalleryItem, existingURL
 	entryURLs := make(map[string]string, len(entry.Resources))
 	for _, resource := range entry.Resources {
 		kind := ""
-		switch {
-		case strings.Contains(resource.Protocol, "CAM_RAW_JPG"), strings.Contains(resource.Protocol, "CAM_HSP_RAW_JPG"):
+		switch lumixsync.ClassifyMediaProtocol(resource.Protocol) {
+		case lumixsync.MediaProtocolCombinedRAWJPEG:
 			return nil, nil, errors.New("combined RAW/JPEG resource requires protocol verification")
-		case strings.Contains(resource.Protocol, "CAM_HSP_RAW"), strings.Contains(resource.Protocol, "CAM_RAW"):
+		case lumixsync.MediaProtocolRAW:
 			recognized = true
 			if source.IncludeRAW {
 				kind = "raw"
 			}
-		case strings.Contains(resource.Protocol, "CAM_HSP_JPG"), strings.Contains(resource.Protocol, "CAM_ORG"):
+		case lumixsync.MediaProtocolJPEG:
 			recognized = true
 			kind = "image"
-		case strings.Contains(resource.Protocol, "CAM_AVC_MP4"), strings.Contains(resource.Protocol, "CAM_AVC_MOV"), strings.Contains(resource.Protocol, "CAM_AVC_TS"), strings.Contains(resource.Protocol, "CAM_FOCUS_SELECT_MP4"):
+		case lumixsync.MediaProtocolVideo:
 			recognized = true
+			kind = "video"
 		}
 		if kind == "" {
 			continue
 		}
-		name := originalName(resource.Protocol)
+		name := lumixsync.ExtractOriginalFileName(resource.Protocol)
 		if name == "" || resource.Size <= 0 || strings.TrimSpace(resource.URL) == "" {
 			return nil, nil, errors.New("camera resource lacks verified name, size, or URL")
 		}
@@ -350,18 +351,4 @@ func (source *Source) OpenMedia(ctx context.Context, item syncengine.MediaItem) 
 		return nil, fmt.Errorf("camera media length does not match gallery (expected %d, got %d)", item.Size, got)
 	}
 	return response.Body, nil
-}
-
-func originalName(protocol string) string {
-	const prefix = "OriginalFileName='"
-	start := strings.Index(protocol, prefix)
-	if start < 0 {
-		return ""
-	}
-	value := protocol[start+len(prefix):]
-	end := strings.IndexByte(value, '\'')
-	if end < 0 {
-		return ""
-	}
-	return value[:end]
 }

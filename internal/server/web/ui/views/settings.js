@@ -196,6 +196,7 @@ export default {
         targetDirectory: targetPath.value,
         syncType: draft.value.syncType,
         concurrency: 1,
+        autoDisconnectAfterSync: Boolean(draft.value.autoDisconnectAfterSync),
       })
       saving.value = false
       if (result.ok) {
@@ -236,7 +237,7 @@ export default {
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
     <span class="modal-handle" aria-hidden="true"></span>
     <header class="modal-head">
-      <div><h3 id="settings-title">同步设置</h3><p>保存目录、同步内容与相机地址</p></div>
+      <div><h3 id="settings-title">同步设置</h3><p>保存目录、同步内容、连接行为与相机地址</p></div>
       <button class="icon-btn" @click="$emit('close')" aria-label="关闭"><UiIcon name="close"/></button>
     </header>
 
@@ -313,17 +314,27 @@ export default {
           </div>
         </div>
 
-        <span class="field-hint" v-if="fsContext.inFnos">通过飞牛文件系统选择并自动完成目录授权；同步的照片直接写入该目录，同名文件不会覆盖。</span>
-        <span class="field-hint" v-else>通过文件系统浏览并选择保存目录；同步的照片直接写入该目录，同名文件不会覆盖。</span>
+        <span class="field-hint" v-if="fsContext.inFnos">通过飞牛文件系统选择并自动完成目录授权；同步的照片和视频直接写入该目录，同名文件不会覆盖。</span>
+        <span class="field-hint" v-else>通过文件系统浏览并选择保存目录；同步的照片和视频直接写入该目录，同名文件不会覆盖。</span>
       </div>
 
       <div class="field">
         <span class="field-label">同步内容</span>
         <div class="seg" style="display:grid;grid-template-columns:1fr 1fr">
-          <button type="button" :class="{on: draft.syncType === 'photos'}" @click="draft.syncType = 'photos'">JPEG 照片</button>
-          <button type="button" :class="{on: draft.syncType === 'photos-and-raw'}" @click="draft.syncType = 'photos-and-raw'">JPEG + RAW</button>
+          <button type="button" :class="{on: draft.syncType === 'photos'}" @click="draft.syncType = 'photos'">照片 + 视频</button>
+          <button type="button" :class="{on: draft.syncType === 'photos-and-raw'}" @click="draft.syncType = 'photos-and-raw'">照片 + 视频 + RAW</button>
         </div>
+        <span class="field-hint">照片和视频始终同步；RAW 选项仅控制是否额外同步 RAW 原文件。</span>
       </div>
+
+      <label class="setting-toggle" :class="{disabled: busy}">
+        <span class="setting-toggle-copy">
+          <strong>同步完成后自动断开相机连接 <em>默认开启</em></strong>
+          <small>同步成功后释放相机会话并停止心跳；关闭后会保持连接，方便立即再次同步。</small>
+        </span>
+        <input type="checkbox" v-model="draft.autoDisconnectAfterSync" :disabled="busy"/>
+        <span class="switch-ui" aria-hidden="true"></span>
+      </label>
 
       <div class="field">
         <span class="field-label">并发下载<em>固定 1 路</em></span>

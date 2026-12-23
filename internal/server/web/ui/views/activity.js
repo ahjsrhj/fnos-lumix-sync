@@ -8,10 +8,11 @@ const LINE_TAGS = { alert: 'WARN', warn: 'WARN', busy: 'LIVE', ok: 'OK', muted: 
 export default {
   name: 'ActivityView',
   components: { UiIcon, AnimNumber },
-  props: { task: Object, config: Object, host: Object },
+  props: { task: Object, config: Object, host: Object, syncStarting: Boolean },
   emits: ['cancel', 'open-folder', 'start'],
   setup(props) {
     const running = computed(() => props.task.state === 'running')
+    const autoDisconnected = computed(() => props.task.state === 'completed' && Boolean(props.task.autoDisconnected))
     const processed = computed(() => (props.task.completed || 0) + (props.task.skipped || 0))
     const current = computed(() => props.task.current || null)
     const files = computed(() => Array.isArray(props.task.files) ? props.task.files : [])
@@ -69,6 +70,9 @@ export default {
         if (props.task.skipped) entries.push({ time: '', tone: 'muted', text: `跳过 ${props.task.skipped} 个文件（已存在或不在同步范围）。` })
         if (props.task.failed) entries.push({ time: '', tone: 'alert', text: `同步已停止：${props.task.failed} 个文件处理失败，后续文件未继续处理。` })
         if (props.task.lastError) entries.push({ time: '', tone: 'alert', text: props.task.lastError })
+        if (autoDisconnected.value) {
+          entries.push({ time: '', tone: 'ok', text: '同步完成，已自动断开相机连接，可在设置中调整。' })
+        }
         if (props.task.finishedAt) {
           const tone = props.task.state === 'failed' ? 'alert' : props.task.state === 'cancelled' ? 'muted' : 'ok'
           entries.push({ time: formatClock(props.task.finishedAt), tone, text: `任务结束：${taskLabels[props.task.state] || props.task.state}。` })
@@ -100,7 +104,7 @@ export default {
     const tagOf = (tone) => LINE_TAGS[tone] || 'INFO'
 
     return {
-      running, processed, current, speedText, pct, currentPct, started, lines,
+      running, autoDisconnected, processed, current, speedText, pct, currentPct, started, lines,
       scroller, onScroll, tagOf, taskLabels, formatTime, formatDuration, formatClock,
     }
   },
@@ -124,6 +128,9 @@ export default {
     <div class="stat"><span>耗时</span><strong>{{ formatDuration(task.startedAt, running ? '' : task.finishedAt) }}</strong></div>
     <div class="stat"><span>上次完成</span><strong>{{ formatTime(task.finishedAt) }}</strong></div>
   </div>
+  <p class="callout ok" v-if="autoDisconnected">
+    <UiIcon name="check"/><span>同步完成，已自动断开相机连接，可在设置中调整。</span>
+  </p>
 
   <div class="progress-caption" v-if="!started">
     <span>已处理 <b>{{ processed }}</b> / {{ task.discovered || 0 }} 个文件</span>
@@ -161,7 +168,9 @@ export default {
       <strong>还没有同步记录</strong>
       <p>配对相机并选择保存目录后，在总览页点击「开始同步」即可，这里会实时显示进度与结果。</p>
       <div class="empty-actions">
-        <button class="btn btn-primary" @click="$emit('start')"><UiIcon name="play"/>开始同步</button>
+        <button class="btn btn-primary" :class="{'is-busy': syncStarting}" :disabled="syncStarting" @click="$emit('start')">
+          <UiIcon :name="syncStarting ? 'refresh' : 'play'"/>{{ syncStarting ? '正在启动…' : '开始同步' }}
+        </button>
       </div>
     </div>
   </div>

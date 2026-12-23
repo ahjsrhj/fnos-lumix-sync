@@ -22,7 +22,7 @@ const SCOPES = [
   { key: 'dlna', label: '图库 DLNA' },
   { key: 'media', label: '媒体下载' },
   { key: 'sync', label: '同步' },
-  { key: 'gallery', label: '照片浏览' },
+  { key: 'gallery', label: '媒体浏览' },
   { key: 'config', label: '配置' },
   { key: 'system', label: '系统' },
 ]

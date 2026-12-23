@@ -77,7 +77,7 @@ type GalleryResponse struct {
 
 var (
 	errGalleryNotPaired = errors.New("请先在「相机连接」页完成配对。")
-	errGalleryBusy      = errors.New("当前正在同步，请等待同步完成后再浏览照片。")
+	errGalleryBusy      = errors.New("当前正在同步，请等待同步完成后再浏览媒体。")
 	errThumbNotFound    = errors.New("缩略图不可用。")
 )
 
@@ -488,7 +488,7 @@ func (runtime *Runtime) cacheThumb(run uint64, cacheKey string, data []byte, con
 func (runtime *Runtime) DeleteGalleryItems(ctx context.Context, user GatewayUser, req GalleryDeleteRequest) (GalleryDeleteResponse, error) {
 	target := strings.ToLower(strings.TrimSpace(req.Target))
 	if target != "camera" && target != "nas" && target != "both" {
-		return GalleryDeleteResponse{}, errors.New("删除目标无效，请选择删除相机照片或 NAS 照片。")
+		return GalleryDeleteResponse{}, errors.New("删除目标无效，请选择删除相机媒体或 NAS 媒体。")
 	}
 	deleteCamera := target == "camera" || target == "both"
 	deleteNAS := target == "nas" || target == "both"
@@ -504,10 +504,10 @@ func (runtime *Runtime) DeleteGalleryItems(ctx context.Context, user GatewayUser
 		ids = append(ids, id)
 	}
 	if len(ids) == 0 {
-		return GalleryDeleteResponse{}, errors.New("请先选择要删除的照片。")
+		return GalleryDeleteResponse{}, errors.New("请先选择要删除的媒体。")
 	}
 	if len(ids) > 200 {
-		return GalleryDeleteResponse{}, errors.New("单次最多删除 200 张照片。")
+		return GalleryDeleteResponse{}, errors.New("单次最多删除 200 项媒体。")
 	}
 
 	runtime.mu.RLock()
@@ -527,7 +527,7 @@ func (runtime *Runtime) DeleteGalleryItems(ctx context.Context, user GatewayUser
 
 	if deleteNAS {
 		if strings.TrimSpace(config.TargetDirectory) == "" {
-			return GalleryDeleteResponse{}, errors.New("尚未设置 NAS 保存目录，无法删除 NAS 照片。")
+			return GalleryDeleteResponse{}, errors.New("尚未设置 NAS 保存目录，无法删除 NAS 媒体。")
 		}
 		if err := runtime.validateTargetDirectoryAccess(ctx, user, config.TargetDirectory); err != nil {
 			return GalleryDeleteResponse{}, err
@@ -799,18 +799,18 @@ func friendlyCameraDeleteError(err error) string {
 	if errors.As(err, &upnpErr) {
 		switch upnpErr.Code {
 		case 711, 725:
-			return "相机拒绝删除该照片（可能已开启写保护或相机限制远程删除）"
+			return "相机拒绝删除该媒体（可能已开启写保护或相机限制远程删除）"
 		case 701:
-			return "相机中未找到该照片，可能已被删除"
+			return "相机中未找到该媒体，可能已被删除"
 		case 401, 501:
-			return "当前相机不支持通过 Wi-Fi 远程删除照片，请在相机机身上删除"
+			return "当前相机不支持通过 Wi-Fi 远程删除媒体，请在相机机身上删除"
 		default:
 			if upnpErr.Code > 0 {
 				return fmt.Sprintf("相机删除失败（UPnP 错误 %d）", upnpErr.Code)
 			}
 		}
 	}
-	return "删除相机照片失败，请确认相机在线且处于回放模式"
+	return "删除相机媒体失败，请确认相机在线且处于回放模式"
 }
 
 func friendlyNASDeleteError(err error) string {
@@ -824,17 +824,17 @@ func friendlyNASDeleteError(err error) string {
 func formatDeleteSummary(resp GalleryDeleteResponse) string {
 	var parts []string
 	if resp.CameraDeleted > 0 {
-		parts = append(parts, fmt.Sprintf("已从相机删除 %d 张照片", resp.CameraDeleted))
+		parts = append(parts, fmt.Sprintf("已从相机删除 %d 项媒体", resp.CameraDeleted))
 	}
 	if resp.NASDeleted > 0 {
 		if resp.NASFiles > resp.NASDeleted {
-			parts = append(parts, fmt.Sprintf("已从 NAS 删除 %d 张照片（共 %d 个文件）", resp.NASDeleted, resp.NASFiles))
+			parts = append(parts, fmt.Sprintf("已从 NAS 删除 %d 项媒体（共 %d 个文件）", resp.NASDeleted, resp.NASFiles))
 		} else {
-			parts = append(parts, fmt.Sprintf("已从 NAS 删除 %d 张照片", resp.NASDeleted))
+			parts = append(parts, fmt.Sprintf("已从 NAS 删除 %d 项媒体", resp.NASDeleted))
 		}
 	}
 	if resp.Skipped > 0 {
-		parts = append(parts, fmt.Sprintf("跳过 %d 张未同步照片", resp.Skipped))
+		parts = append(parts, fmt.Sprintf("跳过 %d 项未同步媒体", resp.Skipped))
 	}
 	if resp.Failed > 0 {
 		firstErr := ""
@@ -848,13 +848,13 @@ func formatDeleteSummary(resp GalleryDeleteResponse) string {
 			return firstErr
 		}
 		if firstErr != "" {
-			parts = append(parts, fmt.Sprintf("%d 张失败：%s", resp.Failed, firstErr))
+			parts = append(parts, fmt.Sprintf("%d 项失败：%s", resp.Failed, firstErr))
 		} else {
-			parts = append(parts, fmt.Sprintf("%d 张删除失败", resp.Failed))
+			parts = append(parts, fmt.Sprintf("%d 项删除失败", resp.Failed))
 		}
 	}
 	if len(parts) == 0 {
-		return "未删除任何照片。"
+		return "未删除任何媒体。"
 	}
 	return strings.Join(parts, "，") + "。"
 }
@@ -869,18 +869,18 @@ func buildGalleryPhoto(item lumixsync.GalleryItem, mediaClient *lumixsync.MediaC
 		rawURL := strings.TrimSpace(res.URL)
 		validURL := rawURL != "" && mediaClient != nil && mediaClient.ValidateURL(rawURL) == nil
 		proto := res.Protocol
-		name := extractOriginalFileName(proto)
+		name := lumixsync.ExtractOriginalFileName(proto)
 
-		switch {
-		case strings.Contains(proto, "CAM_TN"):
+		switch lumixsync.ClassifyMediaProtocol(proto) {
+		case lumixsync.MediaProtocolThumbnail:
 			if validURL && thumbURL == "" {
 				thumbURL = rawURL
 			}
-		case strings.Contains(proto, "CAM_LRGTN"):
+		case lumixsync.MediaProtocolPreview:
 			if validURL && previewURL == "" {
 				previewURL = rawURL
 			}
-		case strings.Contains(proto, "CAM_HSP_RAW_JPG"), strings.Contains(proto, "CAM_RAW_JPG"):
+		case lumixsync.MediaProtocolCombinedRAWJPEG:
 			hasJPG = true
 			hasRAW = true
 			if name != "" && jpgName == "" {
@@ -889,7 +889,7 @@ func buildGalleryPhoto(item lumixsync.GalleryItem, mediaClient *lumixsync.MediaC
 			if res.Size > 0 && jpgSize == 0 {
 				jpgSize = res.Size
 			}
-		case strings.Contains(proto, "CAM_HSP_RAW"), strings.Contains(proto, "CAM_RAW"):
+		case lumixsync.MediaProtocolRAW:
 			hasRAW = true
 			if name != "" && rawName == "" {
 				rawName = name
@@ -897,7 +897,7 @@ func buildGalleryPhoto(item lumixsync.GalleryItem, mediaClient *lumixsync.MediaC
 			if res.Size > 0 {
 				rawSize = res.Size
 			}
-		case strings.Contains(proto, "CAM_HSP_JPG"), strings.Contains(proto, "CAM_ORG"):
+		case lumixsync.MediaProtocolJPEG:
 			hasJPG = true
 			if name != "" && jpgName == "" {
 				jpgName = name
@@ -908,7 +908,7 @@ func buildGalleryPhoto(item lumixsync.GalleryItem, mediaClient *lumixsync.MediaC
 			if validURL && orgJpgURL == "" {
 				orgJpgURL = rawURL
 			}
-		case strings.Contains(proto, "CAM_AVC_MP4"), strings.Contains(proto, "CAM_AVC_MOV"), strings.Contains(proto, "CAM_AVC_TS"), strings.Contains(strings.ToLower(proto), "video/"):
+		case lumixsync.MediaProtocolVideo:
 			hasVideo = true
 			if name != "" && videoName == "" {
 				videoName = name
@@ -1043,20 +1043,6 @@ func buildGalleryPhoto(item lumixsync.GalleryItem, mediaClient *lumixsync.MediaC
 			localRAWPath: localRAWPath,
 			localPaths:   localPaths,
 		}
-}
-
-func extractOriginalFileName(protocol string) string {
-	const prefix = "OriginalFileName='"
-	start := strings.Index(protocol, prefix)
-	if start < 0 {
-		return ""
-	}
-	value := protocol[start+len(prefix):]
-	end := strings.IndexByte(value, '\'')
-	if end < 0 {
-		return ""
-	}
-	return value[:end]
 }
 
 func syncedKey(name string, size int64) string {

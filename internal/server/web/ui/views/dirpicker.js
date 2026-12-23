@@ -232,7 +232,7 @@ export default {
         <div class="empty" v-else-if="entries.length === 0">
           <span class="empty-ico"><UiIcon name="folder"/></span>
           <strong>此目录下没有子文件夹</strong>
-          <p>可以直接点击下方「选择此目录」将照片保存到当前位置，或新建一个子文件夹。</p>
+          <p>可以直接点击下方「选择此目录」将照片和视频保存到当前位置，或新建一个子文件夹。</p>
         </div>
 
         <ul class="dir-list" v-else :class="{loading}">

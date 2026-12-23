@@ -20,6 +20,7 @@ export default {
     pairing: Object,
     config: Object,
     task: Object,
+    syncStarting: Boolean,
     loadGallery: Function,
     thumbUrl: Function,
     deletePhotos: Function,
@@ -63,7 +64,7 @@ export default {
       error: '',
     })
 
-    const busy = computed(() => props.task.state === 'running')
+    const busy = computed(() => props.task.state === 'running' || Boolean(props.syncStarting))
     const selectedCount = computed(() => selected.value.size)
     const selectedSyncedCount = computed(() => {
       let count = 0
@@ -103,8 +104,8 @@ export default {
       const delCam = deleteDialog.deleteCamera
       const delNas = deleteDialog.syncedCount > 0 && deleteDialog.deleteNas
       if (delCam && delNas) return '确认同时删除相机和 NAS'
-      if (delCam) return '确认删除相机照片'
-      if (delNas) return '确认删除 NAS 照片'
+      if (delCam) return '确认删除相机媒体'
+      if (delNas) return '确认删除 NAS 媒体'
       return '请先选择删除范围'
     })
 
@@ -112,18 +113,18 @@ export default {
       const delCam = deleteDialog.deleteCamera
       const delNas = deleteDialog.syncedCount > 0 && deleteDialog.deleteNas
       if (delCam && delNas) {
-        return '二次确认：将同时永久删除相机存储卡上的原图和 NAS 已同步文件，此操作不可撤销。'
+        return '二次确认：将同时永久删除相机存储卡上的原文件和 NAS 已同步文件，此操作不可撤销。'
       }
       if (delCam && deleteDialog.syncedCount === 0) {
-        return '二次确认：所选照片尚未同步到 NAS，从相机永久删除后将彻底丢失且无法恢复。'
+        return '二次确认：所选媒体尚未同步到 NAS，从相机永久删除后将彻底丢失且无法恢复。'
       }
       if (delCam) {
-        return '二次确认：照片将从相机存储卡永久删除且无法恢复，请确认已完成备份。'
+        return '二次确认：所选媒体将从相机存储卡永久删除且无法恢复，请确认已完成备份。'
       }
       if (delNas) {
         return '二次确认：将从 NAS 保存目录永久删除已同步的本地文件，相机中的原图不受影响。'
       }
-      return '请至少勾选一项要删除的位置（相机照片或 NAS 照片）。'
+      return '请至少勾选一项要删除的位置（相机媒体或 NAS 媒体）。'
     })
 
     function showNotice(tone, text) {
@@ -191,7 +192,7 @@ export default {
         }
         if (!opts.keepScroll && stageEl.value) stageEl.value.scrollTop = 0
       } catch (err) {
-        errorMsg.value = err.message || '读取相机照片失败。'
+        errorMsg.value = err.message || '读取相机媒体失败。'
       } finally {
         loading.value = false
       }
@@ -348,7 +349,7 @@ export default {
         const nasDeletedIds = new Set(results.filter((r) => r.nasDeleted).map((r) => r.id))
 
         if (res.failed > 0 && cameraDeletedIds.size === 0 && nasDeletedIds.size === 0) {
-          deleteDialog.error = res.message || '删除照片失败，请重试。'
+          deleteDialog.error = res.message || '删除媒体失败，请重试。'
           return
         }
 
@@ -392,7 +393,7 @@ export default {
             nextStart = Math.max(0, data.start - pageSize)
           }
           deleteDialog.open = false
-          showNotice(res.failed > 0 ? 'warn' : 'ok', res.message || '照片已删除。')
+          showNotice(res.failed > 0 ? 'warn' : 'ok', res.message || '媒体已删除。')
           await fetchPage(data.objectId, nextStart, false, {
             preserveLightboxIndex: wasLightboxOpen ? prevLightboxIdx : -1,
             keepScroll: true,
@@ -401,9 +402,9 @@ export default {
         }
 
         deleteDialog.open = false
-        showNotice(res.failed > 0 ? 'warn' : 'ok', res.message || '照片已删除。')
+        showNotice(res.failed > 0 ? 'warn' : 'ok', res.message || '媒体已删除。')
       } catch (err) {
-        deleteDialog.error = (err && err.message) || '删除照片失败，请稍后重试。'
+        deleteDialog.error = (err && err.message) || '删除媒体失败，请稍后重试。'
       } finally {
         deleteDialog.submitting = false
       }
@@ -494,12 +495,12 @@ export default {
 <section class="page gallery-page">
   <header class="page-head gallery-head">
     <div class="page-head-copy">
-      <h2>相机照片</h2>
+      <h2>相机媒体</h2>
       <p v-if="pairing.paired">
         {{ data.camera || pairing.camera || 'LUMIX' }} · 共 {{ data.total }} 项
-        <template v-if="selectedCount"> · 已选 <b>{{ selectedCount }}</b> 张</template>
+        <template v-if="selectedCount"> · 已选 <b>{{ selectedCount }}</b> 项</template>
       </p>
-      <p v-else>浏览相机 SD 卡中的照片与缩略图，支持按需勾选同步、增量同步或全量同步。</p>
+      <p v-else>浏览相机 SD 卡中的照片与视频，支持按需勾选同步、增量同步或全量同步。</p>
     </div>
   </header>
 
@@ -511,8 +512,8 @@ export default {
 
   <div class="selbar" v-if="pairing.paired && selectedCount">
     <span>
-      已选中 <strong>{{ selectedCount }}</strong> 张照片
-      <template v-if="selectedSyncedCount"> · 其中 <strong>{{ selectedSyncedCount }}</strong> 张已同步</template>
+      已选中 <strong>{{ selectedCount }}</strong> 项媒体
+      <template v-if="selectedSyncedCount"> · 其中 <strong>{{ selectedSyncedCount }}</strong> 项已同步</template>
     </span>
     <div class="selbar-actions">
       <button class="btn btn-primary btn-sm" :disabled="busy" @click="syncSelected">
@@ -545,14 +546,14 @@ export default {
           <button :class="{on: order === 'desc'}" :disabled="loading || busy" @click="order === 'desc' ? null : toggleOrder()">最新优先</button>
           <button :class="{on: order === 'asc'}" :disabled="loading || busy" @click="order === 'asc' ? null : toggleOrder()">最早优先</button>
         </div>
-        <button class="icon-btn" :class="{'is-spinning': loading}" :disabled="loading || busy" title="刷新照片列表" aria-label="刷新照片列表" @click="fetchPage(data.objectId, data.start, true)"><UiIcon name="refresh"/></button>
+        <button class="icon-btn" :class="{'is-spinning': loading}" :disabled="loading || busy" title="刷新媒体列表" aria-label="刷新媒体列表" @click="fetchPage(data.objectId, data.start, true)"><UiIcon name="refresh"/></button>
         <button class="btn btn-ghost btn-sm" v-if="data.items.length" :disabled="loading" @click="toggleSelectPage">
           <UiIcon name="check"/>{{ allPageSelected ? '取消全选' : '全选本页' }}
         </button>
-        <button class="btn btn-ghost btn-sm" :disabled="busy" title="定位本地最新照片在相机中的位置，仅拉取该照片之后的新增照片" @click="syncIncremental">
+        <button class="btn btn-ghost btn-sm" :disabled="busy" title="定位本地最新媒体在相机中的位置，仅拉取该媒体之后的新增照片和视频" @click="syncIncremental">
           <UiIcon name="bolt"/>增量同步
         </button>
-        <button class="btn btn-ghost btn-sm" :disabled="busy" title="对比本地目录与相机全部照片，仅下载缺失照片并跳过已存在文件" @click="syncFull">
+        <button class="btn btn-ghost btn-sm" :disabled="busy" title="对比本地目录与相机全部媒体，仅下载缺失的照片和视频并跳过已存在文件" @click="syncFull">
           <UiIcon name="layers"/>全量同步
         </button>
       </div>
@@ -562,7 +563,7 @@ export default {
       <div class="empty" v-if="!pairing.paired">
         <span class="empty-ico"><UiIcon name="camera"/></span>
         <strong>尚未连接相机</strong>
-        <p>请先在「相机连接」页完成局域网配对；打开照片浏览时会自动将相机切换到回放模式。</p>
+        <p>请先在「相机连接」页完成局域网配对；打开媒体浏览时会自动将相机切换到回放模式。</p>
         <div class="empty-actions">
           <button class="btn btn-primary" @click="$emit('open-connection')"><UiIcon name="connect"/>前往相机连接</button>
         </div>
@@ -576,7 +577,7 @@ export default {
 
       <div class="empty" v-else-if="errorMsg">
         <span class="empty-ico alert"><UiIcon name="alert"/></span>
-        <strong>无法加载照片列表</strong>
+        <strong>无法加载媒体列表</strong>
         <p>{{ errorMsg }}</p>
         <div class="empty-actions">
           <button class="btn btn-primary" @click="fetchPage(data.objectId, data.start, true)"><UiIcon name="refresh"/>重试</button>
@@ -585,7 +586,7 @@ export default {
 
       <div class="empty" v-else-if="data.items.length === 0 && data.containers.length === 0">
         <span class="empty-ico"><UiIcon name="image"/></span>
-        <strong>当前目录没有照片</strong>
+        <strong>当前目录没有媒体</strong>
         <p>相机存储卡中没有可显示的媒体文件，或可点击刷新重新读取。</p>
       </div>
 
@@ -614,7 +615,7 @@ export default {
             <button
               class="photo-check"
               :class="{checked: selected.has(item.id)}"
-              :aria-label="selected.has(item.id) ? '取消选中' : '选中照片'"
+              :aria-label="selected.has(item.id) ? '取消选中' : '选中媒体'"
               @click.stop="toggleSelect(item)"
             >
               <UiIcon v-if="selected.has(item.id)" name="check"/>
@@ -689,7 +690,7 @@ export default {
             <UiIcon name="check"/>{{ selected.has(activeItem.id) ? '已选中' : '选中' }}
           </button>
           <button class="btn btn-primary btn-sm desktop-only" :disabled="busy" @click="syncSingle(activeItem)">
-            <UiIcon name="play"/>同步这张
+            <UiIcon name="play"/>同步此媒体
           </button>
           <button class="btn btn-danger-ghost btn-sm desktop-only" :disabled="busy || loading" @click="openDeleteSingle(activeItem)">
             <UiIcon name="trash"/>删除
@@ -698,7 +699,7 @@ export default {
         </div>
       </header>
       <div class="lightbox-body">
-        <button class="lightbox-nav prev" :disabled="lightboxIndex <= 0" aria-label="上一张" @click="stepLightbox(-1)">‹</button>
+        <button class="lightbox-nav prev" :disabled="lightboxIndex <= 0" aria-label="上一项" @click="stepLightbox(-1)">‹</button>
         <img
           v-if="activeItem.hasPreview && !brokenPreviews.has(activeItem.id)"
           :key="activeItem.id"
@@ -709,10 +710,10 @@ export default {
         <div v-else class="photo-ph large">
           <UiIcon name="image"/><span>此媒体无预览图</span>
         </div>
-        <button class="lightbox-nav next" :disabled="lightboxIndex >= data.items.length - 1" aria-label="下一张" @click="stepLightbox(1)">›</button>
+        <button class="lightbox-nav next" :disabled="lightboxIndex >= data.items.length - 1" aria-label="下一项" @click="stepLightbox(1)">›</button>
       </div>
       <footer class="lightbox-mobile-bar">
-        <button class="btn btn-ghost nav-only" :disabled="lightboxIndex <= 0" aria-label="上一张" @click="stepLightbox(-1)">‹</button>
+        <button class="btn btn-ghost nav-only" :disabled="lightboxIndex <= 0" aria-label="上一项" @click="stepLightbox(-1)">‹</button>
         <button class="btn btn-ghost" @click="toggleSelect(activeItem)">
           <UiIcon name="check"/>{{ selected.has(activeItem.id) ? '已选' : '选中' }}
         </button>
@@ -722,7 +723,7 @@ export default {
         <button class="btn btn-danger-ghost" :disabled="busy || loading" @click="openDeleteSingle(activeItem)">
           <UiIcon name="trash"/>删除
         </button>
-        <button class="btn btn-ghost nav-only" :disabled="lightboxIndex >= data.items.length - 1" aria-label="下一张" @click="stepLightbox(1)">›</button>
+        <button class="btn btn-ghost nav-only" :disabled="lightboxIndex >= data.items.length - 1" aria-label="下一项" @click="stepLightbox(1)">›</button>
       </footer>
     </div>
   </div>
@@ -732,7 +733,7 @@ export default {
       <div class="modal-handle" aria-hidden="true"></div>
       <header class="modal-head">
         <div>
-          <h3 id="delete-modal-title">确认删除照片</h3>
+          <h3 id="delete-modal-title">确认删除媒体</h3>
           <p>删除操作不可撤销，请仔细确认范围。</p>
         </div>
         <button class="icon-btn" aria-label="关闭" :disabled="deleteDialog.submitting" @click="closeDeleteDialog">
@@ -742,13 +743,13 @@ export default {
 
       <div class="modal-body">
         <p class="delete-summary" v-if="deleteDialog.items.length === 1">
-          目标照片：<strong>{{ deleteDialog.items[0].title }}</strong>
+          目标媒体：<strong>{{ deleteDialog.items[0].title }}</strong>
           <span v-if="deleteDialog.syncedCount > 0" class="badge badge-ok">已同步</span>
           <span v-else class="badge badge-muted">未同步</span>
         </p>
         <p class="delete-summary" v-else>
-          已选中 <strong>{{ deleteDialog.items.length }}</strong> 张照片
-          <template v-if="deleteDialog.syncedCount > 0">（其中 <strong>{{ deleteDialog.syncedCount }}</strong> 张已同步到 NAS）</template>
+          已选中 <strong>{{ deleteDialog.items.length }}</strong> 项媒体
+          <template v-if="deleteDialog.syncedCount > 0">（其中 <strong>{{ deleteDialog.syncedCount }}</strong> 项已同步到 NAS）</template>
           <template v-else>（均尚未同步到 NAS）</template>
         </p>
 
@@ -758,9 +759,9 @@ export default {
             <span class="delete-opt-check" aria-hidden="true"><UiIcon v-if="deleteDialog.deleteCamera" name="check"/></span>
             <span class="delete-opt-ico camera"><UiIcon name="camera"/></span>
             <span class="delete-opt-copy">
-              <strong>删除相机照片</strong>
-              <small v-if="deleteDialog.items.length === 1">从相机 SD 卡永久删除该原图，删除后不可恢复。</small>
-              <small v-else>从相机 SD 卡永久删除所选 {{ deleteDialog.items.length }} 张照片，删除后不可恢复。</small>
+              <strong>删除相机媒体</strong>
+              <small v-if="deleteDialog.items.length === 1">从相机 SD 卡永久删除该原文件，删除后不可恢复。</small>
+              <small v-else>从相机 SD 卡永久删除所选 {{ deleteDialog.items.length }} 项媒体，删除后不可恢复。</small>
             </span>
           </label>
 
@@ -773,10 +774,10 @@ export default {
             <span class="delete-opt-check" aria-hidden="true"><UiIcon v-if="deleteDialog.deleteNas" name="check"/></span>
             <span class="delete-opt-ico nas"><UiIcon name="folder"/></span>
             <span class="delete-opt-copy">
-              <strong>删除 NAS 照片</strong>
-              <small v-if="deleteDialog.items.length === 1">删除 NAS 目录中已同步的文件（含同名 JPG / RAW），保留相机原图。</small>
-              <small v-else-if="deleteDialog.syncedCount === deleteDialog.items.length">删除 NAS 目录中已同步的 {{ deleteDialog.syncedCount }} 张照片文件（含同名 JPG / RAW），保留相机原图。</small>
-              <small v-else>删除 NAS 目录中已同步的 {{ deleteDialog.syncedCount }} 张照片文件（其余 {{ deleteDialog.items.length - deleteDialog.syncedCount }} 张未同步将自动跳过），保留相机原图。</small>
+              <strong>删除 NAS 媒体</strong>
+              <small v-if="deleteDialog.items.length === 1">删除 NAS 目录中已同步的文件（含同名 JPG / RAW / 视频），保留相机原文件。</small>
+              <small v-else-if="deleteDialog.syncedCount === deleteDialog.items.length">删除 NAS 目录中已同步的 {{ deleteDialog.syncedCount }} 项媒体文件（含同名 JPG / RAW / 视频），保留相机原文件。</small>
+              <small v-else>删除 NAS 目录中已同步的 {{ deleteDialog.syncedCount }} 项媒体文件（其余 {{ deleteDialog.items.length - deleteDialog.syncedCount }} 项未同步将自动跳过），保留相机原文件。</small>
             </span>
           </label>
         </div>

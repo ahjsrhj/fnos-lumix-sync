@@ -132,6 +132,41 @@ func TestGalleryBrowseAndThumbProxy(t *testing.T) {
 	}
 }
 
+func TestGalleryVideoDoesNotEnterNASImageDecodePath(t *testing.T) {
+	for _, protocol := range []string{
+		"http-get:*:video/mp4:PANASONIC.COM_PN=CAM_AVC_MP4;OriginalFileName='CLIP.MP4'",
+		"http-get:*:video/mp4:PANASONIC.COM_PN=CAM_FOCUS_SELECT_MP4;OriginalFileName='CLIP.MP4'",
+	} {
+		t.Run(protocol, func(t *testing.T) {
+			const localPath = "/nas/CLIP.MP4"
+			item := lumixsync.GalleryItem{
+				ID:    "video-item",
+				Class: "object.item.videoItem",
+				Resources: []lumixsync.MediaResource{{
+					Protocol: protocol,
+					Size:     4096,
+					URL:      "http://127.0.0.1/CLIP.MP4",
+				}},
+			}
+			photo, cached := buildGalleryPhoto(item, nil, map[string]string{
+				syncedKey("CLIP.MP4", 4096): localPath,
+			})
+			if photo.Kind != "video" || !photo.Synced {
+				t.Fatalf("unexpected video metadata: %+v", photo)
+			}
+			if photo.HasThumb || photo.HasPreview {
+				t.Fatalf("video was incorrectly exposed as a NAS image thumbnail: %+v", photo)
+			}
+			if cached.localJPGPath != "" || cached.localRAWPath != "" {
+				t.Fatalf("video was passed to an image-only NAS decoder path: %+v", cached)
+			}
+			if len(cached.localPaths) != 1 || cached.localPaths[0] != localPath {
+				t.Fatalf("video path was not retained for deletion/status: %+v", cached)
+			}
+		})
+	}
+}
+
 func TestTaskStartWithSelectedItemsValidation(t *testing.T) {
 	runtime := taskFixture(t)
 	handler := HandlerWithRuntime("test", runtime)

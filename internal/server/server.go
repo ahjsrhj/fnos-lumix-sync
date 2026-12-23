@@ -222,7 +222,7 @@ func handleConfig(response http.ResponseWriter, request *http.Request, runtime *
 	case http.MethodGet, http.MethodHead:
 		writeJSON(response, http.StatusOK, runtime.Config())
 	case http.MethodPut:
-		var config Config
+		config := runtime.Config()
 		decoder := json.NewDecoder(http.MaxBytesReader(response, request.Body, 16<<10))
 		if err := decoder.Decode(&config); err != nil {
 			http.Error(response, "invalid JSON", http.StatusBadRequest)

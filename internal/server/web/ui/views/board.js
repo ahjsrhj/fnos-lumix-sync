@@ -6,10 +6,12 @@ import { AnimNumber, formatTime, formatClock, formatDuration, formatBytes, forma
 export default {
   name: 'BoardView',
   components: { UiIcon, AnimNumber },
-  props: { config: Object, fsContext: Object, host: Object, pairing: Object, task: Object },
+  props: { config: Object, fsContext: Object, host: Object, pairing: Object, task: Object, syncStarting: Boolean },
   emits: ['start-task', 'cancel-task', 'open', 'view', 'edit', 'open-folder'],
   setup(props, { emit }) {
     const running = computed(() => props.task.state === 'running')
+    const syncBusy = computed(() => Boolean(props.syncStarting))
+    const autoDisconnected = computed(() => props.task.state === 'completed' && Boolean(props.task.autoDisconnected))
     const processed = computed(() => (props.task.completed || 0) + (props.task.skipped || 0))
     const current = computed(() => props.task.current || null)
     const speedText = computed(() => running.value && current.value ? formatSpeed(current.value.speed) : '—')
@@ -58,7 +60,7 @@ export default {
           tone: props.task.state === 'failed' ? 'alert' : (finished ? 'ok' : 'muted'),
           title: '本次同步',
           detail: finished
-            ? `完成 ${props.task.completed} 张 · 跳过 ${props.task.skipped} 张${props.task.failed ? ` · 失败 ${props.task.failed} 张` : ''}`
+            ? `完成 ${props.task.completed} 个文件 · 跳过 ${props.task.skipped} 个文件${props.task.failed ? ` · 失败 ${props.task.failed} 个文件` : ''}`
             : '尚未运行同步任务',
           time: formatTime(props.task.finishedAt),
         },
@@ -84,7 +86,7 @@ export default {
     const facts = computed(() => [
       { label: '相机', value: props.pairing.camera || '未识别' },
       { label: '保存目录', value: targetDisplay.value },
-      { label: '同步内容', value: props.config.syncType === 'photos-and-raw' ? 'JPEG + RAW' : 'JPEG' },
+      { label: '同步内容', value: props.config.syncType === 'photos-and-raw' ? '照片、视频 + RAW' : '照片与视频' },
       { label: '并发路数', value: `${props.config.concurrency} 路` },
       { label: '持续监测', value: props.pairing.connected ? '在线（心跳保活）' : (props.pairing.paired ? '已断开' : '未连接') },
       { label: '相机地址', value: props.config.cameraAddress || '自动发现' },
@@ -93,16 +95,16 @@ export default {
     const headline = computed(() => {
       if (running.value) return `正在传输 ${pct.value}%`
       if (props.task.state === 'failed') return '同步需要关注'
-      if (props.task.state === 'completed') return '照片已安全落盘'
+      if (props.task.state === 'completed') return '照片与视频已安全落盘'
       if (!props.config.targetDirectory) return '先选择保存目录'
       if (!props.pairing.paired) return '连接相机，开始备份'
       return '一切就绪，随时同步'
     })
 
     const subline = computed(() => {
-      if (running.value) return `正在从相机读取照片写入目标目录，已处理 <b>${processed.value}</b> / ${props.task.discovered || 0} 个文件。单个文件失败会先重试，仍失败则停止同步。`
+      if (running.value) return `正在从相机读取照片和视频写入目标目录，已处理 <b>${processed.value}</b> / ${props.task.discovered || 0} 个文件。单个文件失败会先重试，仍失败则停止同步。`
       if (props.task.state === 'failed') return props.task.lastError || '同步已停止，已完成的文件会保留，可查看同步记录定位原因。'
-      if (!props.config.targetDirectory) return '指定 NAS 上存放照片的文件夹后，即可与相机建立连接并开始备份。'
+      if (!props.config.targetDirectory) return '指定 NAS 上存放照片和视频的文件夹后，即可与相机建立连接并开始备份。'
       if (!props.pairing.paired) return '确保相机与 NAS 处于同一局域网，在相机上打开「应用连接」后完成一次配对。'
       return '相机只读同步、不覆盖已有文件；浏览或同步时自动切换相机到回放模式。'
     })
@@ -114,7 +116,7 @@ export default {
     }
 
     return {
-      running, processed, current, speedText, filePercent, pct, dial, dialOffset, dialTone, counts, recent, facts, setup, showSetup,
+      running, syncBusy, autoDisconnected, processed, current, speedText, filePercent, pct, dial, dialOffset, dialTone, counts, recent, facts, setup, showSetup,
       headline, subline, taskLabels, pairingLabel, pairingTone, targetDisplay,
       formatBytes, formatClock, formatDuration, formatTime, onStep,
     }
@@ -141,6 +143,9 @@ export default {
         </div>
 
         <div class="progress" :class="{'is-running': running}" v-if="running || task.discovered" :style="{'--pct': pct + '%'}"><i></i></div>
+        <p class="callout ok auto-disconnect-note" v-if="autoDisconnected">
+          <UiIcon name="check"/><span>同步完成，已自动断开相机连接，可在设置中调整。</span>
+        </p>
 
         <div class="transfer-live" v-if="running && current">
           <span class="transfer-file" :title="current.fileName">【{{ current.fileName }}】</span>
@@ -155,13 +160,13 @@ export default {
         </div>
 
         <div class="hero-actions">
-          <button v-if="!running" class="btn btn-primary btn-lg" @click="$emit('start-task')">
-            <UiIcon name="play"/>{{ task.state === 'completed' ? '再次同步' : '开始同步' }}
+          <button v-if="!running" class="btn btn-primary btn-lg" :class="{'is-busy': syncBusy}" :disabled="syncBusy" @click="$emit('start-task')">
+            <UiIcon :name="syncBusy ? 'refresh' : 'play'"/>{{ syncBusy ? '正在启动…' : (task.state === 'completed' ? '再次同步' : '开始同步') }}
           </button>
           <button v-else class="btn btn-danger-ghost btn-lg" @click="$emit('cancel-task')">
             <UiIcon name="stop"/>取消同步
           </button>
-          <button class="btn btn-ghost" @click="$emit('view', 'gallery')"><UiIcon name="image"/>浏览照片</button>
+          <button class="btn btn-ghost" @click="$emit('view', 'gallery')"><UiIcon name="image"/>浏览媒体</button>
           <button class="btn btn-ghost" v-if="host && host.connected && config.targetDirectory" @click="$emit('open-folder')"><UiIcon name="folder"/>打开目录</button>
         </div>
       </div>
@@ -186,6 +191,7 @@ export default {
       :key="step.key"
       class="step-card"
       :class="{done: step.done, current: step.current}"
+      :disabled="step.action === 'sync' && syncBusy"
       @click="onStep(step)"
     >
       <div class="step-top">

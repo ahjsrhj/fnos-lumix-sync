@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,8 +29,9 @@ func taskFixture(t *testing.T) *Runtime {
 	return runtime
 }
 
-// restoreCameraSession re-pairs the fixture camera. A finished sync releases the
-// session, so any test that starts a second task has to pair again first.
+// restoreCameraSession re-pairs the fixture camera. A successful sync releases
+// the session by default, so any test that starts a second task has to pair
+// again first.
 func restoreCameraSession(t *testing.T, runtime *Runtime) {
 	t.Helper()
 	runtime.mu.Lock()
@@ -88,8 +91,12 @@ func TestFinishedSyncReleasesCameraSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	status := waitTask(t, runtime)
-	if status.State != "completed" {
+	if status.State != "completed" || !status.AutoDisconnected {
 		t.Fatalf("unexpected task state: %+v", status)
+	}
+	encoded, err := json.Marshal(status)
+	if err != nil || !strings.Contains(string(encoded), `"autoDisconnected":true`) {
+		t.Fatalf("autoDisconnected marker missing from task JSON: %s %v", encoded, err)
 	}
 	pairing := runtime.PairingStatus()
 	if pairing.Paired || pairing.Connected || pairing.State != "idle" {
@@ -111,21 +118,127 @@ func TestFinishedSyncReleasesCameraSession(t *testing.T) {
 	}
 }
 
-func TestCancelledSyncAlsoReleasesCameraSession(t *testing.T) {
+func TestCompletedSyncKeepsCameraSessionWhenAutoDisconnectDisabled(t *testing.T) {
 	runtime := taskFixture(t)
+	runtime.config.AutoDisconnectAfterSync = false
+	monitorStopped := make(chan struct{})
+	runtime.monitorCancel = func() { close(monitorStopped) }
 	runtime.runTask = func(ctx context.Context, config Config, camera cameraSession, statePath string, update func(syncengine.Progress)) (syncengine.Progress, error) {
-		<-ctx.Done()
-		return syncengine.Progress{}, ctx.Err()
+		return syncengine.Progress{Discovered: 1, Completed: 1}, nil
 	}
 	if err := runtime.StartTask(); err != nil {
 		t.Fatal(err)
 	}
-	if !runtime.CancelTask() {
-		t.Fatal("cancel was rejected")
+	status := waitTask(t, runtime)
+	if status.State != "completed" || status.AutoDisconnected {
+		t.Fatalf("unexpected task state: %+v", status)
 	}
-	waitTask(t, runtime)
-	if pairing := runtime.PairingStatus(); pairing.Paired || pairing.Connected {
-		t.Fatalf("camera session was kept after a cancelled sync: %+v", pairing)
+	if pairing := runtime.PairingStatus(); !pairing.Paired || !pairing.Connected {
+		t.Fatalf("camera session was released with auto-disconnect disabled: %+v", pairing)
+	}
+	runtime.mu.RLock()
+	camera := runtime.camera
+	monitorCancel := runtime.monitorCancel
+	pairRun := runtime.pairRun
+	runtime.mu.RUnlock()
+	if camera == nil || monitorCancel == nil {
+		t.Fatal("camera session or keep-alive monitor was discarded")
+	}
+	select {
+	case <-monitorStopped:
+		t.Fatal("keep-alive monitor was stopped with auto-disconnect disabled")
+	default:
+	}
+
+	// A completed task must not prevent the retained monitor from issuing heartbeats.
+	var heartbeats int32
+	cameraServer := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		atomic.AddInt32(&heartbeats, 1)
+		fmt.Fprint(response, "<camrply><result>ok</result></camrply>")
+	}))
+	defer cameraServer.Close()
+	client, err := lumixsync.NewClient(cameraServer.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.monitorInterval = 5 * time.Millisecond
+	monitorCtx, stopMonitor := context.WithCancel(context.Background())
+	monitorDone := make(chan struct{})
+	go func() {
+		runtime.monitorConnection(monitorCtx, pairRun, client, "session")
+		close(monitorDone)
+	}()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && atomic.LoadInt32(&heartbeats) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	stopMonitor()
+	<-monitorDone
+	if atomic.LoadInt32(&heartbeats) == 0 {
+		t.Fatal("retained keep-alive monitor did not issue heartbeats after completion")
+	}
+}
+
+func TestUnfinishedSyncKeepsCameraSessionForRetry(t *testing.T) {
+	for _, autoDisconnect := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancelled/auto=%t", autoDisconnect), func(t *testing.T) {
+			runtime := taskFixture(t)
+			runtime.config.AutoDisconnectAfterSync = autoDisconnect
+			monitorStopped := make(chan struct{})
+			runtime.monitorCancel = func() { close(monitorStopped) }
+			runtime.runTask = func(ctx context.Context, config Config, camera cameraSession, statePath string, update func(syncengine.Progress)) (syncengine.Progress, error) {
+				<-ctx.Done()
+				return syncengine.Progress{}, ctx.Err()
+			}
+			if err := runtime.StartTask(); err != nil {
+				t.Fatal(err)
+			}
+			if !runtime.CancelTask() {
+				t.Fatal("cancel was rejected")
+			}
+			status := waitTask(t, runtime)
+			if status.State != "cancelled" || status.AutoDisconnected {
+				t.Fatalf("unexpected cancelled task: %+v", status)
+			}
+			assertCameraSessionRetained(t, runtime, monitorStopped)
+		})
+		t.Run(fmt.Sprintf("failed/auto=%t", autoDisconnect), func(t *testing.T) {
+			runtime := taskFixture(t)
+			runtime.config.AutoDisconnectAfterSync = autoDisconnect
+			monitorStopped := make(chan struct{})
+			runtime.monitorCancel = func() { close(monitorStopped) }
+			runtime.runTask = func(ctx context.Context, config Config, camera cameraSession, statePath string, update func(syncengine.Progress)) (syncengine.Progress, error) {
+				return syncengine.Progress{Failed: 1}, errors.New("camera transfer failed")
+			}
+			if err := runtime.StartTask(); err != nil {
+				t.Fatal(err)
+			}
+			status := waitTask(t, runtime)
+			if status.State != "failed" || status.AutoDisconnected || status.LastError == "" {
+				t.Fatalf("unexpected failed task: %+v", status)
+			}
+			assertCameraSessionRetained(t, runtime, monitorStopped)
+		})
+	}
+}
+
+func assertCameraSessionRetained(t *testing.T, runtime *Runtime, monitorStopped <-chan struct{}) {
+	t.Helper()
+	pairing := runtime.PairingStatus()
+	if !pairing.Paired || !pairing.Connected {
+		t.Fatalf("unfinished sync released the camera session: %+v", pairing)
+	}
+	runtime.mu.RLock()
+	camera := runtime.camera
+	monitorCancel := runtime.monitorCancel
+	runtime.mu.RUnlock()
+	if camera == nil || monitorCancel == nil {
+		t.Fatal("unfinished sync discarded the camera session or monitor")
+	}
+	select {
+	case <-monitorStopped:
+		t.Fatal("unfinished sync stopped the keep-alive monitor")
+	default:
 	}
 }
 

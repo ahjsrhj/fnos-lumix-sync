@@ -6,10 +6,17 @@ const base = location.pathname
   .replace(/\/+$/, '')
 
 export function useLumixApi() {
-  const config = reactive({ cameraAddress: '', discoveryMethod: 'manual', targetDirectory: '', syncType: 'photos', concurrency: 1 })
+  const config = reactive({
+    cameraAddress: '',
+    discoveryMethod: 'manual',
+    targetDirectory: '',
+    syncType: 'photos',
+    concurrency: 1,
+    autoDisconnectAfterSync: true,
+  })
   const fsContext = reactive({ loaded: false, inFnos: false, openApiAvailable: false, appName: 'lumixsync', isAdmin: false, uid: 0, authorizedPaths: [], target: null })
   const pairing = reactive({ state: 'idle', message: '正在读取相机状态。', paired: false, connected: false, camera: '' })
-  const task = reactive({ state: 'idle', discovered: 0, completed: 0, skipped: 0, failed: 0, current: null, files: [] })
+  const task = reactive({ state: 'idle', discovered: 0, completed: 0, skipped: 0, failed: 0, current: null, files: [], autoDisconnected: false })
   const health = reactive({ version: '', online: false })
   const error = reactive({ message: '' })
   let preferredLang = ''
@@ -37,21 +44,62 @@ export function useLumixApi() {
     for (const key of Object.keys(target)) if (!(key in next)) delete target[key]
   }
 
-  let busy = false
+  const snapshotVersion = {
+    pairing: { read: 0, write: 0 },
+    task: { read: 0, write: 0 },
+  }
+
+  function beginSnapshotWrite(kind) {
+    snapshotVersion[kind].write += 1
+    return snapshotVersion[kind].write
+  }
+
+  function commitSnapshotWrite(kind, version, target, snapshot) {
+    if (snapshotVersion[kind].write !== version) return false
+    snapshotVersion[kind].write += 1
+    apply(target, snapshot)
+    return true
+  }
+
   async function refresh() {
-    if (busy) return
-    busy = true
-    try {
-      const [h, p, t] = await Promise.all([api('/health'), api('/api/pairing'), api('/api/task')])
-      health.version = h.version || ''
-      health.online = h.status === 'ok'
-      apply(pairing, p)
-      apply(task, t)
-    } catch (err) {
+    const pairingWriteVersion = snapshotVersion.pairing.write
+    const taskWriteVersion = snapshotVersion.task.write
+    const pairingReadVersion = ++snapshotVersion.pairing.read
+    const taskReadVersion = ++snapshotVersion.task.read
+    const [healthResult, pairingResult, taskResult] = await Promise.allSettled([
+      api('/health'),
+      api('/api/pairing'),
+      api('/api/task'),
+    ])
+    let healthOk = false
+    let pairingOk = false
+    let taskOk = false
+
+    if (healthResult.status === 'fulfilled') {
+      const next = healthResult.value
+      health.version = next.version || ''
+      health.online = next.status === 'ok'
+      healthOk = true
+    } else {
       health.online = false
-    } finally {
-      busy = false
     }
+    if (
+      pairingResult.status === 'fulfilled' &&
+      snapshotVersion.pairing.write === pairingWriteVersion &&
+      snapshotVersion.pairing.read === pairingReadVersion
+    ) {
+      apply(pairing, pairingResult.value)
+      pairingOk = true
+    }
+    if (
+      taskResult.status === 'fulfilled' &&
+      snapshotVersion.task.write === taskWriteVersion &&
+      snapshotVersion.task.read === taskReadVersion
+    ) {
+      apply(task, taskResult.value)
+      taskOk = true
+    }
+    return { healthOk, pairingOk, taskOk }
   }
 
   let configBusy = false
@@ -128,22 +176,31 @@ export function useLumixApi() {
   }
 
   async function pairingAction(action) {
+    const version = beginSnapshotWrite('pairing')
+    let ok = false
     try {
-      apply(pairing, await api(`/api/pairing?action=${action}`, {
+      const snapshot = await api(`/api/pairing?action=${action}`, {
         method: 'POST',
         headers: { 'X-Requested-With': 'XMLHttpRequest' },
-      }))
-      error.message = ''
+      })
+      ok = true
+      if (commitSnapshotWrite('pairing', version, pairing, snapshot)) {
+        error.message = ''
+      }
     } catch (err) {
-      if (action === 'cancel') error.message = '取消配对失败，请稍后重试。'
-      else if (action === 'disconnect') error.message = '断开连接失败：请先等待同步任务结束。'
-      else error.message = '启动配对失败，请稍后重试。'
+      if (snapshotVersion.pairing.write === version) {
+        if (action === 'cancel') error.message = '取消配对失败，请稍后重试。'
+        else if (action === 'disconnect') error.message = '断开连接失败：请先等待同步任务结束。'
+        else error.message = '启动配对失败，请稍后重试。'
+      }
     }
     await refresh()
-    return { ok: !error.message }
+    return { ok }
   }
 
   async function startTask(options) {
+    const version = beginSnapshotWrite('task')
+    let ok = false
     try {
       const fetchOptions = {
         method: 'POST',
@@ -153,15 +210,21 @@ export function useLumixApi() {
         fetchOptions.headers['Content-Type'] = 'application/json'
         fetchOptions.body = JSON.stringify(options)
       }
-      apply(task, await api('/api/task?action=start', fetchOptions))
-      error.message = ''
+      const snapshot = await api('/api/task?action=start', fetchOptions)
+      ok = true
+      if (commitSnapshotWrite('task', version, task, snapshot)) {
+        error.message = ''
+      }
     } catch (err) {
-      const serverMsg = err && err.message ? err.message.trim() : ''
-      error.message = serverMsg && /[\u4e00-\u9fa5]/.test(serverMsg)
-        ? serverMsg
-        : '无法启动同步：请确认相机已配对、目标目录已选择并可写入。'
+      if (snapshotVersion.task.write === version) {
+        const serverMsg = err && err.message ? err.message.trim() : ''
+        error.message = serverMsg && /[\u4e00-\u9fa5]/.test(serverMsg)
+          ? serverMsg
+          : '无法启动同步：请确认相机已配对、目标目录已选择并可写入。'
+      }
     }
     await refresh()
+    return { ok, task: { ...task } }
   }
 
   async function loadGallery({ objectId = '0', start = 0, limit = 24, order = 'desc', refresh: force = false } = {}) {
@@ -193,13 +256,23 @@ export function useLumixApi() {
   }
 
   async function cancelTask() {
+    const version = beginSnapshotWrite('task')
+    let ok = false
     try {
-      await api('/api/task?action=cancel', { method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest' } })
-      task.cancelActive = true
+      const result = await api('/api/task?action=cancel', { method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+      ok = true
+      if (snapshotVersion.task.write === version) {
+        snapshotVersion.task.write += 1
+        task.cancelActive = Boolean(result && result.cancelled)
+        error.message = ''
+      }
     } catch (err) {
-      error.message = '取消同步失败，请稍后重试。'
+      if (snapshotVersion.task.write === version) {
+        error.message = '取消同步失败，请稍后重试。'
+      }
     }
     await refresh()
+    return { ok, task: { ...task } }
   }
 
   // Diagnostic log pages: no cursor returns the newest page, `before` pages backwards,

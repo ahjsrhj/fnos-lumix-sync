@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -135,7 +137,7 @@ func TestConfigAndDiagnostics(t *testing.T) {
 	}
 	var config Config
 	// Concurrency is pinned server-side, so any requested value is forced back to 1.
-	if err := json.Unmarshal(response.Body.Bytes(), &config); err != nil || config.CameraAddress != "192.168.54.1" || config.Concurrency != 1 {
+	if err := json.Unmarshal(response.Body.Bytes(), &config); err != nil || config.CameraAddress != "192.168.54.1" || config.Concurrency != 1 || !config.AutoDisconnectAfterSync {
 		t.Fatalf("config response: %+v %v", config, err)
 	}
 	response = httptest.NewRecorder()
@@ -165,5 +167,74 @@ func TestRuntimeConfigPersistsAndRejectsCredentials(t *testing.T) {
 	reloaded, err := NewRuntime("v", path)
 	if err != nil || reloaded.Config().CameraAddress != "camera.local" {
 		t.Fatalf("reload config: %+v %v", reloaded.Config(), err)
+	}
+}
+
+func TestAutoDisconnectConfigDefaultsCompatibilityAndExplicitFalse(t *testing.T) {
+	if !DefaultConfig().AutoDisconnectAfterSync {
+		t.Fatal("auto disconnect must default to enabled")
+	}
+
+	root := t.TempDir()
+	configPath := filepath.Join(root, "config.json")
+	legacy := `{"cameraAddress":"camera.local","discoveryMethod":"manual","targetDirectory":"","syncType":"photos","concurrency":1}`
+	if err := os.WriteFile(configPath, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := NewRuntime("test", configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !runtime.Config().AutoDisconnectAfterSync {
+		t.Fatal("legacy config without autoDisconnectAfterSync did not default to enabled")
+	}
+	handler := HandlerWithRuntime("test", runtime)
+
+	putConfig := func(body string) Config {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(body))
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("PUT /api/config: %d %s", response.Code, response.Body.String())
+		}
+		var config Config
+		if err := json.Unmarshal(response.Body.Bytes(), &config); err != nil {
+			t.Fatal(err)
+		}
+		return config
+	}
+
+	// Older clients omit the new boolean. Decoding into the current config must
+	// preserve the existing true value rather than zeroing it.
+	config := putConfig(`{"cameraAddress":"camera.local","discoveryMethod":"manual","targetDirectory":"","syncType":"photos-and-raw","concurrency":1}`)
+	if !config.AutoDisconnectAfterSync {
+		t.Fatalf("omitted autoDisconnectAfterSync was reset to false: %+v", config)
+	}
+
+	config = putConfig(`{"cameraAddress":"camera.local","discoveryMethod":"manual","targetDirectory":"","syncType":"photos-and-raw","concurrency":1,"autoDisconnectAfterSync":false}`)
+	if config.AutoDisconnectAfterSync {
+		t.Fatalf("explicit false was ignored: %+v", config)
+	}
+	persisted, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(persisted), `"autoDisconnectAfterSync": false`) {
+		t.Fatalf("explicit false was not persisted: %s", persisted)
+	}
+
+	// A later partial update that omits the boolean must preserve the explicit false.
+	config = putConfig(`{"syncType":"photos"}`)
+	if config.AutoDisconnectAfterSync || config.CameraAddress != "camera.local" {
+		t.Fatalf("partial update did not merge current config: %+v", config)
+	}
+	reloaded, err := NewRuntime("test", configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Config().AutoDisconnectAfterSync {
+		t.Fatal("explicit false was lost after reload")
 	}
 }

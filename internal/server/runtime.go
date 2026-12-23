@@ -21,15 +21,16 @@ import (
 )
 
 type Config struct {
-	CameraAddress   string `json:"cameraAddress"`
-	DiscoveryMethod string `json:"discoveryMethod"`
-	TargetDirectory string `json:"targetDirectory"`
-	SyncType        string `json:"syncType"`
-	Concurrency     int    `json:"concurrency"`
+	CameraAddress           string `json:"cameraAddress"`
+	DiscoveryMethod         string `json:"discoveryMethod"`
+	TargetDirectory         string `json:"targetDirectory"`
+	SyncType                string `json:"syncType"`
+	Concurrency             int    `json:"concurrency"`
+	AutoDisconnectAfterSync bool   `json:"autoDisconnectAfterSync"`
 }
 
 func DefaultConfig() Config {
-	return Config{DiscoveryMethod: "manual", SyncType: "photos", Concurrency: 1}
+	return Config{DiscoveryMethod: "manual", SyncType: "photos", Concurrency: 1, AutoDisconnectAfterSync: true}
 }
 
 // SyncConcurrency is pinned to 1. Concurrent media downloads made the camera reset
@@ -72,17 +73,18 @@ func (config Config) Validate() error {
 }
 
 type TaskStatus struct {
-	State        string                    `json:"state"`
-	StartedAt    time.Time                 `json:"startedAt,omitempty"`
-	FinishedAt   time.Time                 `json:"finishedAt,omitempty"`
-	Current      *syncengine.FileProgress  `json:"current,omitempty"`
-	Files        []syncengine.FileProgress `json:"files,omitempty"`
-	Discovered   int                       `json:"discovered"`
-	Completed    int                       `json:"completed"`
-	Skipped      int                       `json:"skipped"`
-	Failed       int                       `json:"failed"`
-	LastError    string                    `json:"lastError,omitempty"`
-	CancelActive bool                      `json:"cancelActive"`
+	State            string                    `json:"state"`
+	StartedAt        time.Time                 `json:"startedAt,omitempty"`
+	FinishedAt       time.Time                 `json:"finishedAt,omitempty"`
+	Current          *syncengine.FileProgress  `json:"current,omitempty"`
+	Files            []syncengine.FileProgress `json:"files,omitempty"`
+	Discovered       int                       `json:"discovered"`
+	Completed        int                       `json:"completed"`
+	Skipped          int                       `json:"skipped"`
+	Failed           int                       `json:"failed"`
+	LastError        string                    `json:"lastError,omitempty"`
+	CancelActive     bool                      `json:"cancelActive"`
+	AutoDisconnected bool                      `json:"autoDisconnected"`
 }
 
 type Runtime struct {
@@ -167,11 +169,12 @@ func NewRuntime(version, configPath string) (*Runtime, error) {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 	runtime.logs.Info("system", "已加载配置", map[string]string{
-		"cameraAddress":   runtime.config.CameraAddress,
-		"discoveryMethod": runtime.config.DiscoveryMethod,
-		"syncType":        runtime.config.SyncType,
-		"concurrency":     strconv.Itoa(runtime.config.Concurrency),
-		"targetSet":       fmt.Sprintf("%t", runtime.config.TargetDirectory != ""),
+		"cameraAddress":           runtime.config.CameraAddress,
+		"discoveryMethod":         runtime.config.DiscoveryMethod,
+		"syncType":                runtime.config.SyncType,
+		"concurrency":             strconv.Itoa(runtime.config.Concurrency),
+		"targetSet":               fmt.Sprintf("%t", runtime.config.TargetDirectory != ""),
+		"autoDisconnectAfterSync": fmt.Sprintf("%t", runtime.config.AutoDisconnectAfterSync),
 	})
 	return runtime, nil
 }
@@ -226,11 +229,12 @@ func (runtime *Runtime) UpdateConfig(config Config) error {
 		return err
 	}
 	runtime.logs.Info("config", "配置已更新", map[string]string{
-		"cameraAddress":   config.CameraAddress,
-		"discoveryMethod": config.DiscoveryMethod,
-		"syncType":        config.SyncType,
-		"concurrency":     strconv.Itoa(config.Concurrency),
-		"targetSet":       fmt.Sprintf("%t", config.TargetDirectory != ""),
+		"cameraAddress":           config.CameraAddress,
+		"discoveryMethod":         config.DiscoveryMethod,
+		"syncType":                config.SyncType,
+		"concurrency":             strconv.Itoa(config.Concurrency),
+		"targetSet":               fmt.Sprintf("%t", config.TargetDirectory != ""),
+		"autoDisconnectAfterSync": fmt.Sprintf("%t", config.AutoDisconnectAfterSync),
 	})
 	return nil
 }

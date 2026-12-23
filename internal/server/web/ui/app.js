@@ -12,17 +12,17 @@ import LogsView from './views/logs.js'
 import SettingsModal from './views/settings.js'
 
 const routes = { board: '/', gallery: '/gallery', connection: '/connection', activity: '/activity', logs: '/logs', settings: '/settings' }
-const viewTitles = { board: '总览', gallery: '相机照片', connection: '相机连接', activity: '同步记录', logs: '详细日志' }
+const viewTitles = { board: '总览', gallery: '相机媒体', connection: '相机连接', activity: '同步记录', logs: '详细日志' }
 const viewHints = {
   board: '连接相机 · 选择目录 · 增量备份',
-  gallery: '浏览相机 SD 卡，勾选或增量同步',
+  gallery: '浏览相机 SD 卡中的照片与视频，支持勾选或增量同步',
   connection: '局域网配对一次即可同步',
   activity: '同步进度与脱敏记录',
   logs: '连接与同步的逐步诊断记录',
 }
 const navItems = [
   { key: 'board', label: '总览', icon: 'grid' },
-  { key: 'gallery', label: '相机照片', icon: 'image' },
+  { key: 'gallery', label: '相机媒体', icon: 'image' },
   { key: 'connection', label: '相机连接', icon: 'camera' },
   { key: 'activity', label: '同步记录', icon: 'activity' },
   { key: 'logs', label: '详细日志', icon: 'server' },
@@ -98,11 +98,12 @@ const App = {
       <div class="side-section-label">同步</div>
       <button
         class="side-cta"
-        :class="{'is-running': task.state === 'running'}"
+        :class="{'is-running': task.state === 'running', 'is-busy': syncStarting && task.state !== 'running'}"
+        :disabled="syncStarting && task.state !== 'running'"
         @click="task.state === 'running' ? cancelTask() : onStartTask()"
       >
-        <UiIcon :name="task.state === 'running' ? 'refresh' : 'play'"/>
-        <span>{{ task.state === 'running' ? '同步中 · 点击取消' : '立即同步' }}</span>
+        <UiIcon :name="task.state === 'running' || (syncStarting && task.state !== 'running') ? 'refresh' : 'play'"/>
+        <span>{{ syncStarting && task.state !== 'running' ? '正在启动…' : (task.state === 'running' ? '同步中 · 点击取消' : '立即同步') }}</span>
       </button>
 
       <div class="side-status">
@@ -151,12 +152,12 @@ const App = {
           <button class="btn btn-ghost btn-sm" @click="openSettings"><UiIcon name="settings"/>设置</button>
           <button
             class="btn btn-primary btn-sm"
-            :class="{'is-busy': task.state === 'running'}"
-            :disabled="task.state === 'running'"
+            :class="{'is-busy': syncStarting || task.state === 'running'}"
+            :disabled="syncStarting || task.state === 'running'"
             @click="onStartTask()"
           >
-            <UiIcon :name="task.state === 'running' ? 'refresh' : 'play'"/>
-            <span>{{ task.state === 'running' ? '同步中' : '立即同步' }}</span>
+            <UiIcon :name="syncStarting || task.state === 'running' ? 'refresh' : 'play'"/>
+            <span>{{ syncStarting ? '正在启动' : (task.state === 'running' ? '同步中' : '立即同步') }}</span>
           </button>
         </div>
       </header>
@@ -164,15 +165,17 @@ const App = {
       <main class="stage">
         <Transition name="view" mode="out-in">
           <BoardView v-if="ui.view === 'board'" key="board" :config="config" :fs-context="fsContext" :host="host" :pairing="pairing" :task="task"
+            :sync-starting="syncStarting"
             @start-task="onStartTask" @cancel-task="cancelTask" @open="switchView('connection')" @view="switchView" @edit="openSettings" @open-folder="openTargetFolder"/>
           <GalleryView v-else-if="ui.view === 'gallery'" key="gallery" :pairing="pairing" :config="config" :task="task"
+            :sync-starting="syncStarting"
             :load-gallery="loadGallery" :thumb-url="thumbUrl" :delete-photos="deleteGalleryPhotos"
             @start-task="onGallerySync" @open-connection="switchView('connection')" @edit-settings="openSettings"/>
-          <ConnectionView v-else-if="ui.view === 'connection'" key="connection" :pairing="pairing" :config="config"
-            @pair="pairingAction('start')" @cancel="pairingAction('cancel')" @disconnect="onDisconnect" @edit="openSettings" @logs="switchView('logs')"/>
+          <ConnectionView v-else-if="ui.view === 'connection'" key="connection" :pairing="pairing" :config="config" :pending-sync="syncQueued"
+            @pair="pairingAction('start')" @cancel="onCancelPairing" @disconnect="onDisconnect" @edit="openSettings" @logs="switchView('logs')"/>
           <LogsView v-else-if="ui.view === 'logs'" key="logs" :load-logs="loadLogs" :stream-url="logStreamUrl"
             :clear-logs="clearLogs" :run-connection-test="runConnectionTest"/>
-          <ActivityView v-else key="activity" :task="task" :config="config" :host="host" @cancel="cancelTask" @open-folder="openTargetFolder" @start="onStartTask()"/>
+          <ActivityView v-else key="activity" :task="task" :config="config" :host="host" :sync-starting="syncStarting" @cancel="cancelTask" @open-folder="openTargetFolder" @start="onStartTask()"/>
         </Transition>
       </main>
     </div>
@@ -188,7 +191,7 @@ const App = {
           <UiIcon :name="item.icon"/>
           <i class="mnav-dot" v-if="item.key === 'activity' && task.state === 'running'" aria-hidden="true"></i>
         </span>
-        <span>{{ item.key === 'gallery' ? '照片' : item.key === 'connection' ? '连接' : item.key === 'activity' ? '记录' : item.label }}</span>
+        <span>{{ item.key === 'gallery' ? '媒体' : item.key === 'connection' ? '连接' : item.key === 'activity' ? '记录' : item.label }}</span>
       </button>
     </nav>
 
@@ -210,19 +213,82 @@ const App = {
 `,
   components: { UiIcon, BoardView, GalleryView, ConnectionView, ActivityView, LogsView, SettingsModal },
   setup() {
-    const { config, fsContext, pairing, task, health, error, setLanguage, loadConfig, loadFsContext, listFsDir, createFsDir, refresh, saveConfig, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, deleteGalleryPhotos, loadLogs, logStreamUrl, clearLogs, runConnectionTest } = useLumixApi()
+    const { config, fsContext, pairing, task, health, error, setLanguage, loadConfig, loadFsContext, listFsDir, createFsDir, refresh: refreshApi, saveConfig, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, deleteGalleryPhotos, loadLogs, logStreamUrl, clearLogs, runConnectionTest } = useLumixApi()
     const host = reactive({ connected: false, theme: 'light', language: '' })
     const appBasePath = basePath()
     const scrolled = ref(false)
+    const pendingSyncIntent = ref(null)
+    const syncStarting = ref(false)
     let disposeHost = null
+    let syncIntentSequence = 0
+    let completionBaselineReady = false
+    let observedCompletionKey = ''
+    let lastNotifiedCompletionKey = ''
 
     const pairingActive = computed(() => ['discovering', 'pairing', 'awaiting_confirmation'].includes(pairing.state))
+    const syncQueued = computed(() => Boolean(pendingSyncIntent.value))
     const pairingLabel = computed(() => {
       if (pairing.paired) return '已配对'
       if (pairing.state === 'error') return '配对失败'
       if (pairingActive.value) return '配对中'
       return '未配对'
     })
+    const closeSettings = () => {
+      ui.modal = null
+      if (location.pathname.endsWith('/settings')) pushView('board')
+    }
+    const openSettings = () => {
+      ui.modal = 'settings'
+      try { history.pushState({ view: 'settings' }, '', routeHref('settings')) } catch (error) { /* ignore */ }
+    }
+
+    const taskCompletionKey = (snapshot) => {
+      if (!snapshot || snapshot.state !== 'completed' || !snapshot.finishedAt) return ''
+      return `${snapshot.startedAt || ''}|${snapshot.finishedAt}`
+    }
+    const notifyAutoDisconnect = (snapshot, key) => {
+      if (!key || key === lastNotifiedCompletionKey) return
+      lastNotifiedCompletionKey = key
+      if (snapshot && snapshot.autoDisconnected) {
+        pushToast('同步完成，已自动断开相机连接，可在设置中调整。', 'ok', 7000)
+      }
+    }
+    const establishCompletionBaseline = (snapshot) => {
+      observedCompletionKey = taskCompletionKey(snapshot || task)
+      completionBaselineReady = true
+    }
+    const refresh = async () => {
+      const result = await refreshApi()
+      if (!completionBaselineReady && result && result.taskOk) {
+        establishCompletionBaseline(task)
+      }
+      return result
+    }
+
+    const normalizeSyncOptions = (options) => {
+      const next = options && typeof options === 'object' ? { ...options } : {}
+      if (!next.mode) next.mode = 'incremental'
+      return next
+    }
+    const startSyncTask = async (options) => {
+      const previousKey = taskCompletionKey(task)
+      const result = await startTask(options)
+      if (!result.ok) {
+        pushToast(error.message || '无法启动同步，请稍后重试。', 'alert', 6000)
+        return result
+      }
+      const snapshot = result.task || task
+      const completedKey = taskCompletionKey(snapshot)
+      if (!completionBaselineReady) {
+        completionBaselineReady = true
+        observedCompletionKey = previousKey
+      }
+      if (completedKey && completedKey !== previousKey) {
+        observedCompletionKey = completedKey
+        notifyAutoDisconnect(snapshot, completedKey)
+      }
+      return result
+    }
 
     const manualRefresh = async () => {
       if (ui.refreshing) return
@@ -253,53 +319,167 @@ const App = {
       if (!host.connected) return
       if (running) {
         setHostExitTips({
-          title: '照片正在同步中',
+          title: '照片和视频正在同步中',
           content: '同步任务将在后台继续运行，关闭页面后可随时重新打开查看进度。',
         }, fsContext.appName || 'lumixsync')
       } else {
         setHostExitTips(null, fsContext.appName || 'lumixsync')
       }
     })
-    // Sync needs a live camera session. When the camera is not paired (for
-    // example right after a finished sync released it), start pairing instead
-    // and leave the user on the connection page to confirm on the camera.
-    const ensurePairedThen = async () => {
+
+    const pendingIntentCurrent = (intent) => Boolean(
+      intent && pendingSyncIntent.value && pendingSyncIntent.value.sequence === intent.sequence
+    )
+    const clearPendingSync = (intent) => {
+      if (!pendingIntentCurrent(intent)) return false
+      pendingSyncIntent.value = null
+      return true
+    }
+    const queuePendingSync = (options, phase = 'starting') => {
+      const queued = { options: normalizeSyncOptions(options), sequence: ++syncIntentSequence, phase }
+      pendingSyncIntent.value = queued
+      return queued
+    }
+    const launchQueuedSync = async () => {
+      const queued = pendingSyncIntent.value
+      if (!queued || !(pairing.paired && pairing.connected)) return null
+      if (!String(config.targetDirectory || '').trim()) {
+        clearPendingSync(queued)
+        pushView('board')
+        pushToast('请先选择 NAS 保存目录，再开始同步。', 'warn', 6000)
+        openSettings()
+        return null
+      }
+      pendingSyncIntent.value = null
+      pushView('board')
+      pushToast('相机已连接，正在自动开始同步。', 'info')
+      return await startSyncTask(queued.options)
+    }
+    const startQueuedSync = async () => {
+      if (syncStarting.value || task.state === 'running') return null
+      syncStarting.value = true
+      try {
+        return await launchQueuedSync()
+      } finally {
+        syncStarting.value = false
+      }
+    }
+
+    // Sync needs a live camera session. When the camera is not paired or the
+    // session was released after a completed sync, remember the exact task
+    // options, start pairing, and let the pairing watcher launch it once ready.
+    const ensurePairedThen = async (options) => {
+      if (!String(config.targetDirectory || '').trim()) {
+        pushToast('请先选择 NAS 保存目录，再开始同步。', 'warn', 6000)
+        openSettings()
+        return false
+      }
       if (pairing.paired && pairing.connected) return true
+      const queued = queuePendingSync(options, 'starting')
       if (pairingActive.value) {
+        queued.phase = 'waiting'
         pushView('connection')
-        pushToast('正在等待相机确认配对，请在相机屏幕上确认。', 'info')
+        pushToast('正在配对相机，配对完成后将自动开始同步。', 'info')
         return false
       }
       const result = await pairingAction('start')
+      if (!pendingIntentCurrent(queued)) return false
+      if (pairing.paired && pairing.connected) {
+        pushView('board')
+        await launchQueuedSync()
+        return false
+      }
+      if (result && result.ok && pairingActive.value) {
+        queued.phase = 'waiting'
+        pushView('connection')
+        pushToast('正在配对相机，配对完成后将自动开始同步。', 'info')
+        return false
+      }
+      clearPendingSync(queued)
       pushView('connection')
-      pushToast(result && result.ok ? '请在相机屏幕上确认连接，确认后即可同步。' : (error.message || '启动配对失败，请稍后重试。'), result && result.ok ? 'info' : 'alert')
+      const message = result && result.ok
+        ? '配对未进入等待状态，待执行的同步已取消。'
+        : (error.message || '启动配对失败，待执行的同步已取消。')
+      pushToast(message, 'alert', 6000)
       return false
     }
-    const onStartTask = async () => {
-      if (task.state === 'running') return
-      if (!await ensurePairedThen()) return
-      await startTask()
+    const onStartTask = async (options) => {
+      if (syncStarting.value || task.state === 'running') return
+      syncStarting.value = true
+      try {
+        if (pendingSyncIntent.value && pairing.paired && pairing.connected) {
+          await launchQueuedSync()
+          return
+        }
+        const intent = normalizeSyncOptions(options)
+        if (!await ensurePairedThen(intent)) return
+        await startSyncTask(intent)
+      } finally {
+        syncStarting.value = false
+      }
     }
     const onGallerySync = async (options) => {
-      if (task.state === 'running') return
-      if (!await ensurePairedThen()) return
-      await startTask(options)
-      if (!error.message) pushView('activity')
+      if (syncStarting.value || task.state === 'running') return
+      syncStarting.value = true
+      try {
+        if (pendingSyncIntent.value && pairing.paired && pairing.connected) {
+          const result = await launchQueuedSync()
+          if (result && result.ok) pushView('activity')
+          return
+        }
+        const intent = normalizeSyncOptions(options)
+        if (!await ensurePairedThen(intent)) return
+        const result = await startSyncTask(intent)
+        if (result.ok) pushView('activity')
+      } finally {
+        syncStarting.value = false
+      }
+    }
+    const onCancelPairing = async () => {
+      const hadPending = Boolean(pendingSyncIntent.value)
+      pendingSyncIntent.value = null
+      const result = await pairingAction('cancel')
+      if (hadPending) {
+        pushToast('配对已取消，待执行的同步已取消。', 'warn', 6000)
+      }
+      return result
     }
     const onDisconnect = async () => {
       const result = await pairingAction('disconnect')
       pushToast(result && result.ok ? '已断开与相机的连接' : (error.message || '断开连接失败'), result && result.ok ? 'ok' : 'alert')
     }
+
+    watch(() => [pairing.paired, pairing.connected, pairing.state], () => {
+      if (pairing.paired && pairing.connected) {
+        void startQueuedSync()
+        return
+      }
+      if (!pendingSyncIntent.value) return
+      const queued = pendingSyncIntent.value
+      if (pairingActive.value) {
+        if (queued.phase !== 'waiting') queued.phase = 'waiting'
+        return
+      }
+      if (pairing.state === 'error') {
+        if (clearPendingSync(queued)) {
+          pushToast('配对失败，待执行的同步已取消。', 'alert', 6000)
+        }
+      } else if (pairing.state === 'idle' && queued.phase !== 'starting') {
+        if (clearPendingSync(queued)) {
+          pushToast('配对已取消或中断，待执行的同步已取消。', 'warn', 6000)
+        }
+      }
+    })
+    watch(() => [task.state, task.startedAt, task.finishedAt, task.autoDisconnected], () => {
+      const key = taskCompletionKey(task)
+      if (!key || !completionBaselineReady) return
+      if (key === observedCompletionKey) return
+      observedCompletionKey = key
+      notifyAutoDisconnect(task, key)
+    })
+
     ui.view = viewFromLocation()
     if (ui.view === 'settings') { pushView('board'); ui.modal = 'settings' }
-    const closeSettings = () => {
-      ui.modal = null
-      if (location.pathname.endsWith('/settings')) pushView('board')
-    }
-    const openSettings = () => {
-      ui.modal = 'settings'
-      try { history.pushState({ view: 'settings' }, '', routeHref('settings')) } catch (error) { /* ignore */ }
-    }
     const onPop = () => { ui.view = viewFromLocation() }
     const onKey = (event) => { if (event.key === 'Escape' && ui.modal) closeSettings() }
     const onScroll = () => { scrolled.value = window.scrollY > 6 }
@@ -313,7 +493,7 @@ const App = {
     }
     onMounted(() => {
       loadConfig().finally(() => loadFsContext())
-      refresh().finally(() => scheduleRefresh())
+      refresh().finally(scheduleRefresh)
       // Standalone browsers have no fnOS host: fall back to the OS colour scheme.
       applyTheme(systemTheme())
       if (window.matchMedia) {
@@ -358,9 +538,9 @@ const App = {
     })
     return {
       ui, config, fsContext, host, appBasePath, pairing, task, health, error, formatTime, formatClock, navItems, viewTitles, viewHints,
-      scrolled, pairingActive, pairingLabel, manualRefresh, dismissToast,
+      scrolled, pairingActive, pairingLabel, syncQueued, syncStarting, manualRefresh, dismissToast,
       refresh, saveConfig, loadFsContext, listFsDir, createFsDir, pairingAction, startTask, cancelTask, loadGallery, thumbUrl, deleteGalleryPhotos, loadLogs, logStreamUrl, clearLogs, runConnectionTest, onGallerySync, openTargetFolder,
-      onDisconnect, onStartTask,
+      onDisconnect, onCancelPairing, onStartTask,
       switchView: pushView,
       openSettings: openSettings,
       closeSettings: closeSettings,
